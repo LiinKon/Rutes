@@ -17,7 +17,6 @@ const CALLOUTS = {
   remark: { name: 'Ремарка',          color: '#f0c060' },
   read:   { name: 'Зачитать игрокам', color: '#5b8def' },
   warn:   { name: 'Важно',            color: '#e05a5a' },
-  check:  { name: 'Проверка',         color: '#3aa6a0' },
 };
 const FONTS = [
   { id: 'sans',  name: 'Обычный',      css: 'system-ui,-apple-system,"Segoe UI",Roboto,sans-serif' },
@@ -31,24 +30,46 @@ const ZONE_COLORS = ['#f0c060', '#6cc070', '#5b8def', '#e86fb0', '#a78bfa', '#f0
 const NOTE_COLORS = ['#f3d36b', '#9be08a', '#8fc1ff', '#ffadd2', '#c9b6ff', '#ffbf8a', '#e8e8e8'];
 const TEXT_TYPES = new Set(['card', 'text', 'note', 'callout']);
 const LINKABLE = new Set(['card', 'text', 'note', 'callout', 'image']);
-const APP_VERSION = '1.1.1'; // версия Развилки — менять вместе с desktop/src-tauri/tauri.conf.json
 const MIN_S = 0.08, MAX_S = 3;
 const MOBILE = matchMedia('(pointer: coarse)').matches && Math.min(screen.width, screen.height) < 820;
 if (MOBILE) document.body.classList.add('mobile');
-// приложение для ПК (Tauri) — см. раздел «Приложение для ПК» ниже
-const DESKTOP = !!(window.__TAURI_INTERNALS__ || window.__TAURI__);
-const tauriInvoke = (cmd, args) => (window.__TAURI__?.core?.invoke || window.__TAURI_INTERNALS__.invoke)(cmd, args);
-if (DESKTOP) document.body.classList.add('desktop');
-const BK_KEY = 'razvilka.backupDir';
-let backupDir = ''; try { backupDir = DESKTOP ? localStorage.getItem(BK_KEY) || '' : ''; } catch {}
-let backupTimer = null, lastBackupAt = null;
 
 const $ = (s, r = document) => r.querySelector(s);
 const SVGNS = 'http://www.w3.org/2000/svg';
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 const r1 = v => Math.round(v * 10) / 10;
-const plainOK = (() => { const d = document.createElement('div'); d.contentEditable = 'plaintext-only'; return d.contentEditable === 'plaintext-only'; })();
+function escapeHtml(value) { return String(value ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
+function richTextHtml(value) {
+  const raw = String(value ?? '');
+  if (!/<\/?(?:b|strong|i|em|u|br|span)\b/i.test(raw)) return escapeHtml(raw);
+  const source = document.createElement('template'); source.innerHTML = raw;
+  const clean = node => [...node.childNodes].map(child => {
+    if (child.nodeType === Node.TEXT_NODE) return escapeHtml(child.nodeValue);
+    if (child.nodeType !== Node.ELEMENT_NODE) return '';
+    const tag = child.tagName.toLowerCase();
+    const inner = clean(child);
+    if (tag === 'b' || tag === 'strong') return `<strong>${inner}</strong>`;
+    if (tag === 'i' || tag === 'em') return `<em>${inner}</em>`;
+    if (tag === 'u') return `<u>${inner}</u>`;
+    if (tag === 'span') {
+      const style = child.getAttribute('style') || '';
+      const weight = /font-weight\s*:\s*(normal|400)(?:\s*;|$)/i.test(style) ? 'normal' : /font-weight\s*:\s*(bold|700)(?:\s*;|$)/i.test(style) ? 'bold' : '';
+      const italic = /font-style\s*:\s*italic(?:\s*;|$)/i.test(style);
+      const underline = /text-decoration(?:-line)?\s*:\s*underline(?:\s*;|$)/i.test(style);
+      return `${weight === 'bold' ? '<strong>' : weight === 'normal' ? '<span style="font-weight:normal">' : ''}${italic ? '<em>' : ''}${underline ? '<u>' : ''}${inner}${underline ? '</u>' : ''}${italic ? '</em>' : ''}${weight === 'bold' ? '</strong>' : weight === 'normal' ? '</span>' : ''}`;
+    }
+    if (tag === 'br') return '<br>';
+    if (tag === 'div' || tag === 'p') return `${inner}<br>`;
+    return inner;
+  }).join('');
+  return clean(source.content).replace(/(?:<br>)+$/, '');
+}
+function richTextPlain(value) {
+  const box = document.createElement('div'); box.innerHTML = richTextHtml(value);
+  box.querySelectorAll('br').forEach(br => br.replaceWith('\n'));
+  return box.textContent || '';
+}
 
 const viewport = $('#viewport'), world = $('#world'), svg = $('#edges'), edgeLayer = $('#edgeLayer'),
   tempEdge = $('#tempEdge'), itemLayer = $('#itemLayer'), zoneLayer = $('#zoneLayer'), selbox = $('#selbox');
@@ -91,7 +112,6 @@ let boxMode = false;
 let maxZ = 0;
 const itemEls = new Map(), edgeEls = new Map();
 let editing = null;
-const revealed = new Set(); // открытые спойлеры — только на этот сеанс, после перезапуска снова скрыты
 let lastPointer = null;           // последняя позиция курсора на холсте (экран)
 let searchSet = new Set(), searchHits = [], searchIdx = -1;
 
@@ -114,12 +134,11 @@ function addItem(type, x, y, props = {}) {
 }
 function adjAdd(e) { for (const id of [e.from, e.to]) { let s = adj.get(id); if (!s) adj.set(id, s = new Set()); s.add(e.id); } }
 function adjDel(e) { adj.get(e.from)?.delete(e.id); adj.get(e.to)?.delete(e.id); }
-function addEdge(from, to, label = '', extra) {
+function addEdge(from, to, label = '') {
   if (from === to) return null;
-  for (const id of adj.get(from) || []) { const e = edges.get(id); if (e.from === from && e.to === to) { if (extra) Object.assign(e, extra); return e; } }
-  const e = { id: uid(), from, to, label, ...(extra || {}) }; edges.set(e.id, e); adjAdd(e); dirty(); return e;
+  for (const id of adj.get(from) || []) { const e = edges.get(id); if (e.from === from && e.to === to) return e; }
+  const e = { id: uid(), from, to, label }; edges.set(e.id, e); adjAdd(e); dirty(); return e;
 }
-const edgeExtra = e => (e.kind ? { kind: e.kind, anchor: e.anchor, anchorText: e.anchorText } : undefined);
 function removeEdge(id) { const e = edges.get(id); if (!e) return; adjDel(e); edges.delete(id); if (selEdge === id) selEdge = null; }
 function removeItem(id) {
   for (const eid of [...(adj.get(id) || [])]) removeEdge(eid);
@@ -127,7 +146,7 @@ function removeItem(id) {
   if (editing && editing.id === id) editing = null;
 }
 const touch = it => { it._v = (it._v || 0) + 1; };
-function clean(it) { const o = { ...it }; delete o._v; delete o._paraY; return o; }
+function clean(it) { const o = { ...it }; delete o._v; return o; }
 
 function loadData(its, eds) {
   items.clear(); edges.clear(); adj.clear(); maxZ = 0;
@@ -169,19 +188,13 @@ async function saveNow() {
   if (saving) { saveAgain = true; return; }
   saving = true;
   try {
-    const content = contentChanged; contentChanged = false;
-    if (content) {
-      await DB.put('boards', { id: boardId, items: [...items.values()].map(clean), edges: [...edges.values()], view: { ...view } });
+    await DB.put('boards', { id: boardId, items: [...items.values()].map(clean), edges: [...edges.values()], view: { ...view } });
+    if (contentChanged) {
       const b = ws.boards.find(b => b.id === boardId); if (b) b.updated = Date.now();
-      await saveWs();
-      bc?.postMessage({ type: 'saved', tab: TAB, board: boardId });
-      scheduleBackup();
-    } else {
-      // сдвинули или приблизили холст — пишем только вид, чтобы не затереть правки из другого окна
-      const cur = await DB.get('boards', boardId);
-      if (cur) { cur.view = { ...view }; await DB.put('boards', cur); }
+      contentChanged = false; await saveWs();
     }
     setSaveState(DB.db ? 'Сохранено' : 'Не сохраняется!', DB.db ? '' : 'err'); lastSavedAt = new Date();
+    bc?.postMessage({ type: 'saved', tab: TAB, board: boardId, ws: true });
   } catch (err) { setSaveState('Ошибка сохранения', 'err'); toast('Не удалось сохранить: ' + err.message); }
   saving = false;
   if (saveAgain) { saveAgain = false; saveNow(); }
@@ -224,34 +237,19 @@ function makeEl(it) {
     case 'note': el.innerHTML = `<div data-f="text" data-ph="Заметка"></div>`; break;
     case 'callout': el.innerHTML = `<div class="chead"></div><div data-f="text" data-ph="${ph}"></div>`; break;
     case 'zone': el.innerHTML = `<div class="zlabel" data-f="label" data-ph="Зона"></div>`; break;
-    case 'image': el.innerHTML = `<img alt="" referrerpolicy="no-referrer" draggable="false" decoding="async"><div class="ph"><span class="ph-text">Загрузка…</span><button class="img-retry" type="button" hidden>↻ Загрузить снова</button></div>`;
-      { const img = el.querySelector('img'), ph2 = el.querySelector('.ph'), txt = ph2.querySelector('.ph-text'), rb = ph2.querySelector('.img-retry');
-        img.onload = () => { ph2.hidden = true; el._tries = 0; };
-        img.onerror = () => {
-          if (!img.getAttribute('src')) return;
-          el._tries = (el._tries || 0) + 1;
-          if (el._tries === 1) { setTimeout(() => retryImage(el), 1500); return; } // одна тихая повторная попытка
-          ph2.hidden = false; txt.textContent = 'Картинка не загрузилась'; rb.hidden = false;
-        }; }
+    case 'image': el.innerHTML = `<img alt="" referrerpolicy="no-referrer" draggable="false" decoding="async"><div class="ph">Загрузка…</div>`;
+      { const img = el.querySelector('img'), ph2 = el.querySelector('.ph');
+        img.onload = () => { ph2.hidden = true; };
+        img.onerror = () => { ph2.hidden = false; ph2.textContent = 'Картинка не загрузилась:\n' + img.src; }; }
       break;
   }
   if (LINKABLE.has(it.type)) el.insertAdjacentHTML('beforeend', '<div class="port" title="Потяните, чтобы создать переход"></div>');
-  if (it.type !== 'zone') el.insertAdjacentHTML('beforeend', '<div class="spo"><button class="spo-btn" type="button">🔒 Спойлер — показать</button></div><button class="spo-hide" type="button" title="Снова скрыть (H — скрыть все)">🔒</button>');
   if (it.type === 'zone') el.insertAdjacentHTML('beforeend', ['n', 's', 'e', 'w', 'nw', 'ne', 'sw', 'se'].map(d => `<div class="zh zh-${d}" data-h="${d}"></div>`).join(''));
   else el.insertAdjacentHTML('beforeend', '<div class="rs" data-h="se" title="Размер"></div>');
   el._v = -1;
   return el;
 }
 
-// Повторная загрузка картинки: сначала тот же адрес заново, потом — с меткой против кэша
-function retryImage(el) {
-  const it = items.get(el.dataset.id); if (!it || !it.src) return;
-  const img = el.querySelector('img'), ph = el.querySelector('.ph');
-  ph.hidden = false; ph.querySelector('.ph-text').textContent = 'Загрузка…'; ph.querySelector('.img-retry').hidden = true;
-  const bust = (el._tries || 0) >= 2 ? (it.src.includes('?') ? '&' : '?') + '_r=' + Date.now() : '';
-  img.removeAttribute('src');
-  requestAnimationFrame(() => { img.src = it.src + bust; });
-}
 function applyTextStyle(f, it) {
   f.style.fontFamily = (FONT[it.font] || FONTS[0]).css;
   f.style.fontSize = it.size + 'px';
@@ -265,10 +263,8 @@ function applyTextStyle(f, it) {
 function fill(el, it) {
   el.style.width = it.w + 'px';
   el.style.zIndex = it.z;
-  el.classList.toggle('spoiler', !!it.spoiler);
-  el.classList.toggle('revealed', !!it.spoiler && revealed.has(it.id));
   const isEditing = editing && editing.id === it.id;
-  const setF = (name, val) => { const f = el.querySelector(`[data-f="${name}"]`); if (f && !(isEditing && editing.field === name)) f.textContent = val || ''; return f; };
+  const setF = (name, val) => { const f = el.querySelector(`[data-f="${name}"]`); if (f && !(isEditing && editing.field === name)) f.innerHTML = name === 'text' ? richTextHtml(val) : escapeHtml(val || ''); return f; };
   switch (it.type) {
     case 'card': {
       const k = KIND[it.kind] || KINDS[0];
@@ -290,10 +286,7 @@ function fill(el, it) {
     case 'image': {
       el.style.height = it.h + 'px';
       const img = el.querySelector('img');
-      if (img.getAttribute('src') !== it.src && !(img.getAttribute('src') || '').startsWith(it.src)) {
-        const ph = el.querySelector('.ph'); ph.hidden = false; ph.querySelector('.ph-text').textContent = 'Загрузка…'; ph.querySelector('.img-retry').hidden = true;
-        el._tries = 0; img.src = it.src;
-      }
+      if (img.getAttribute('src') !== it.src) { el.querySelector('.ph').hidden = false; el.querySelector('.ph').textContent = 'Загрузка…'; img.src = it.src; }
       break;
     }
   }
@@ -326,11 +319,7 @@ function render() {
   }
   for (const [id, el] of itemEls) if (!seen.has(id)) { el.remove(); itemEls.delete(id); }
   if (editing && editing.measure) { const it = items.get(editing.id); if (it) measure.push(it); editing.measure = false; }
-  for (const it of measure) {
-    const el = itemEls.get(it.id); if (!el) continue;
-    const h = el.offsetHeight; if (h && h !== it.h) it.h = h;
-    if (it.type === 'card') it._paraY = lod ? null : paraYFromEl(el, it, view.s);
-  }
+  for (const it of measure) { const el = itemEls.get(it.id); if (el) { const h = el.offsetHeight; if (h && h !== it.h) it.h = h; } }
 
   // размеры svg под содержимое
   let bx0 = Infinity, by0 = Infinity, bx1 = -Infinity, by1 = -Infinity;
@@ -355,16 +344,14 @@ function render() {
     eseen.add(e.id);
     let gEl = edgeEls.get(e.id);
     if (!gEl) { gEl = makeEdgeEl(e.id); edgeEls.set(e.id, gEl); edgeLayer.appendChild(gEl); }
-    const pin = e.kind === 'pin';
-    const geo = pin ? pinGeo(a, b, e) : edgeGeo(a, b);
-    if (gEl._pin !== pin) { gEl.classList.toggle('pin', pin); gEl._pin = pin; gEl._sel = null; }
+    const geo = edgeGeo(a, b);
     if (gEl._d !== geo.d) { gEl._hit.setAttribute('d', geo.d); gEl._line.setAttribute('d', geo.d); gEl._d = geo.d; }
     if (gEl._lab !== e.label || gEl._mx !== geo.mx || gEl._my !== geo.my) {
       gEl._text.textContent = e.label; gEl._text.setAttribute('x', geo.mx); gEl._text.setAttribute('y', geo.my);
       gEl._lab = e.label; gEl._mx = geo.mx; gEl._my = geo.my;
     }
     const sel = selEdge === e.id;
-    if (gEl._sel !== sel) { gEl.classList.toggle('sel', sel); gEl._line.setAttribute('marker-end', sel ? 'url(#arrowSel)' : pin ? 'url(#arrowPin)' : 'url(#arrow)'); gEl._sel = sel; }
+    if (gEl._sel !== sel) { gEl.classList.toggle('sel', sel); gEl._line.setAttribute('marker-end', sel ? 'url(#arrowSel)' : 'url(#arrow)'); gEl._sel = sel; }
   }
   for (const [id, el] of edgeEls) if (!eseen.has(id)) { el.remove(); edgeEls.delete(id); }
 
@@ -463,9 +450,6 @@ viewport.addEventListener('pointerdown', e => {
   if (rmb && (MOBILE || ptrs.size)) return;
   // клик внутри редактируемого текста — отдаём браузеру
   if (editing && editing.el.contains(t)) return;
-  // телефон / узкое окно: тап по холсту закрывает боковую панель
-  if ((MOBILE || innerWidth < 760) && !sidebar.classList.contains('hidden')) { toggleSidebar(false); return; }
-  if (t.closest && t.closest('.img-retry')) { const el = t.closest('.item'); if (el) { el._tries = 2; retryImage(el); } return; }
   hideMenu(); hideSwatches();
   const p = vpPoint(e); ptrs.set(e.pointerId, p); lastPointer = p;
   try { viewport.setPointerCapture(e.pointerId); } catch {}
@@ -478,13 +462,11 @@ viewport.addEventListener('pointerdown', e => {
     return;
   }
   if (ptrs.size > 2) return;
-  if (e.pointerType === 'mouse' && e.button === 1) { e.preventDefault(); G = { type: 'pan', start: p, last: p, mid: true, moved: true }; viewport.classList.add('panning'); return; }
+  if (e.pointerType === 'mouse' && e.button === 1) { G = { type: 'pan', start: p, vx0: view.x, vy0: view.y, moved: true }; viewport.classList.add('panning'); return; }
   if (rmb) { G = { type: 'box', start: p, cur: p, add: e.shiftKey || e.ctrlKey }; return; } // зажатая ПКМ — рамка выделения
 
   const itemEl = t.closest('.item');
   const id = itemEl && itemEl.dataset.id, it = id && items.get(id);
-  if (it && t.closest('.spo-btn')) { setRevealed(it, true); ptrs.delete(e.pointerId); return; }
-  if (it && t.closest('.spo-hide')) { setRevealed(it, false); ptrs.delete(e.pointerId); return; }
   if (it && t.closest('.port')) { G = { type: 'link', from: id, start: p, pt: toWorld(p), over: null, moved: false }; return; }
   const handle = it && t.closest('[data-h]');
   if (handle) {
@@ -529,13 +511,8 @@ viewport.addEventListener('pointermove', e => {
     case 'edge': if (!far) return; G.type = 'pan'; // далее как панорама
     // falls through
     case 'pan':
-      // сдвигаем на приращение от прошлого кадра, а не от точки старта:
-      // если во время перетаскивания случайно провернулось колесо (масштаб), холст не прыгает
-      if (far && !G.moved) { G.moved = true; G.last = G.start; }
-      if (G.moved) {
-        const l = G.last || G.start;
-        viewport.classList.add('panning'); view.x += p.x - l.x; view.y += p.y - l.y; G.last = p; viewChanged();
-      }
+      if (far) G.moved = true;
+      if (G.moved) { viewport.classList.add('panning'); view.x = G.vx0 + dx; view.y = G.vy0 + dy; viewChanged(); }
       return;
     case 'move': {
       if (!G.moved) {
@@ -611,14 +588,7 @@ function onUp(e, cancelled) {
       break;
     case 'resize': dirty(); break;
     case 'link':
-      if (g.over) {
-        itemEls.get(g.over)?.classList.remove('target'); commit();
-        const src = items.get(g.from), dst = items.get(g.over);
-        // от проверки, ремарки или заметки к сцене — стрелка-указатель в абзац, на котором отпустили
-        const k = src && dst && src.type !== 'card' && dst.type === 'card' ? paraAtPoint(dst, e.clientX, e.clientY) : null;
-        if (k != null) addEdge(g.from, g.over, '', { kind: 'pin', anchor: k, anchorText: paraList(dst.text)[k].trim().slice(0, 40) });
-        else addEdge(g.from, g.over);
-      }
+      if (g.over) { itemEls.get(g.over)?.classList.remove('target'); commit(); addEdge(g.from, g.over); }
       else if (g.moved) {
         commit();
         const a = items.get(g.from), right = wp.x >= a.x + a.w / 2;
@@ -655,42 +625,26 @@ function drawSelbox() {
 }
 
 viewport.addEventListener('wheel', e => {
-  if (editing && editing.el.contains(e.target) && !e.ctrlKey && !e.shiftKey) return;
+  if (editing && editing.el.contains(e.target) && !e.ctrlKey) return;
   e.preventDefault();
-  if (G && G.mid) return; // пока холст тянут зажатым колесом — случайные прокрутки колеса игнорируем
-  const k = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? viewport.clientHeight : 1;
-  if (e.shiftKey && !e.ctrlKey) {
-    // Shift + колесо — прокрутка вверх/вниз (Windows при Shift отдаёт прокрутку как горизонтальную)
-    const d = (e.deltaY || e.deltaX) * k;
-    view.y -= d * 1.2; viewChanged(); return;
-  }
   const p = vpPoint(e);
-  zoomAt(p.x, p.y, view.s * Math.exp(-e.deltaY * k * (e.ctrlKey ? 0.01 : 0.0015)));
+  const dy = e.deltaMode === 1 ? e.deltaY * 16 : e.deltaY;
+  zoomAt(p.x, p.y, view.s * Math.exp(-dy * (e.ctrlKey ? 0.01 : 0.0015)));
 }, { passive: false });
-viewport.addEventListener('mousedown', e => { if (e.button === 1) e.preventDefault(); }); // без автопрокрутки Windows по колесу
 
 window.addEventListener('resize', schedule);
 
 // ================= Редактирование текста прямо на холсте =================
 function defaultField(it) { return it.type === 'card' ? (it.title ? 'text' : 'title') : it.type === 'zone' ? 'label' : 'text'; }
-function setRevealed(it, on) {
-  if (on) revealed.add(it.id); else revealed.delete(it.id);
-  touch(it); schedule(); renderFmt();
-}
-function hideAllSpoilers() {
-  let n = 0; for (const id of revealed) { const it = items.get(id); if (it) { touch(it); n++; } }
-  revealed.clear(); schedule(); renderFmt();
-  if (n) toast('Спойлеры снова скрыты', 1500);
-}
 function startEdit(id, field) {
   const it = items.get(id); if (!it || it.type === 'image') return;
-  if (it.spoiler && !revealed.has(id)) { setRevealed(it, true); return; } // скрытое сначала открываем
   if (MOBILE && it.type === 'zone') return;
   stopEdit();
   const el = itemEls.get(id); if (!el) return;
   field = field || defaultField(it);
   const f = el.querySelector(`[data-f="${field}"]`); if (!f) return;
-  f.contentEditable = plainOK ? 'plaintext-only' : 'true';
+  f.innerHTML = richTextHtml(it[field] || '');
+  f.contentEditable = 'true';
   el.classList.add('editing');
   editing = { id, field, el: f, snap: snap(), before: it[field] || '', measure: true };
   const caretEnd = () => {
@@ -705,7 +659,7 @@ function startEdit(id, field) {
 function syncEditText() {
   if (!editing) return;
   const it = items.get(editing.id); if (!it) return;
-  it[editing.field] = editing.el.innerText.replace(/\n$/, '').replace(/ /g, ' ');
+  it[editing.field] = editing.field === 'text' ? richTextHtml(editing.el.innerHTML).replace(/ /g, ' ') : editing.el.innerText.replace(/\n$/, '').replace(/ /g, ' ');
 }
 function stopEdit() {
   if (!editing) return;
@@ -749,7 +703,6 @@ const INSERTS = [
   { type: 'callout', label: 'Ремарка', key: 'R', mk: CALLOUTS.remark.color, props: { variant: 'remark' }, mobile: true },
   { type: 'callout', label: 'Зачитать игрокам', mk: CALLOUTS.read.color, props: { variant: 'read' }, mobile: true },
   { type: 'callout', label: 'Важно', mk: CALLOUTS.warn.color, props: { variant: 'warn' }, mobile: true },
-  { type: 'callout', label: 'Проверка / спасбросок', key: 'K', mk: CALLOUTS.check.color, props: { variant: 'check' }, mobile: true },
   { type: 'zone', label: 'Зона-выделение', key: 'Z', mk: ZONE_COLORS[2] },
   { type: 'image', label: 'Картинка по ссылке', key: 'I', mk: '#9aa1ad' },
 ];
@@ -763,9 +716,8 @@ function showInsertMenu(p, wp) {
 
 // ================= Картинки по ссылке =================
 function askImage(wp) {
-  popAsk({ anchor: lastPointer ? { left: lastPointer.x, right: lastPointer.x, top: lastPointer.y, bottom: lastPointer.y, width: 0, height: 0 } : null,
-    title: 'Картинка по ссылке', placeholder: 'https://… — адрес изображения', ok: 'Вставить',
-    message: 'Правой кнопкой по картинке → «Копировать адрес изображения»' }).then(r => { if (r) addImageFromUrl(r.value, wp); });
+  const url = prompt('Ссылка на картинку (адрес изображения):');
+  if (url) addImageFromUrl(url.trim(), wp);
 }
 function addImageFromUrl(url, wp) {
   if (/^data:image\//i.test(url)) { toast('Это встроенная картинка, а не ссылка. Откройте картинку крупно или на сайте-источнике и скопируйте её адрес.'); return; }
@@ -798,56 +750,9 @@ function imageUrlFrom(dt) {
   const cand = uri || txt;
   return /^https?:\/\/\S+$/i.test(cand) || /^data:image\//i.test(cand) ? cand : null;
 }
-// ---- Копирование блоков: Ctrl+C / Ctrl+X / Ctrl+V ----
-const CLIP_MIME = 'application/x-razvilka';
-let clipMem = null, clipText = '', pasteShift = 0;
-function clipFromSelection() {
-  const list = selItems(); if (!list.length) return null;
-  const ids = new Set(list.map(i => i.id));
-  return { items: list.map(clean), edges: [...edges.values()].filter(e => ids.has(e.from) && ids.has(e.to)).map(e => ({ ...e })) };
-}
-const clipReadable = c => c.items.map(i => [i.title, i.text, i.label].filter(Boolean).join('\n')).filter(Boolean).join('\n\n') || 'Развилка: блоки';
-function onCopy(e, cut) {
-  if (editing || isTyping() || !selected.size) return;
-  const c = clipFromSelection(); if (!c) return;
-  e.preventDefault();
-  const json = JSON.stringify(c);
-  clipMem = c; clipText = clipReadable(c); pasteShift = 0;
-  try { e.clipboardData.setData('text/plain', clipText); e.clipboardData.setData(CLIP_MIME, json); } catch {}
-  try { localStorage.setItem('razvilka.clip', JSON.stringify({ text: clipText, data: c })); } catch {}
-  if (cut) deleteSelection();
-  toast((cut ? 'Вырезано' : 'Скопировано') + ': ' + c.items.length + ' ' + plural(c.items.length, 'блок', 'блока', 'блоков'), 1500);
-}
-const plural = (n, a, b, c) => n % 10 === 1 && n % 100 !== 11 ? a : n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 10 || n % 100 >= 20) ? b : c;
-document.addEventListener('copy', e => onCopy(e, false));
-document.addEventListener('cut', e => onCopy(e, true));
-function pasteBlocks(c) {
-  if (!c || !Array.isArray(c.items) || !c.items.length) return false;
-  commit();
-  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-  for (const o of c.items) { x0 = Math.min(x0, o.x); y0 = Math.min(y0, o.y); x1 = Math.max(x1, o.x + (o.w || 0)); y1 = Math.max(y1, o.y + (o.h || 0)); }
-  const t = viewCenterWorld(); pasteShift += 24;
-  const dx = Math.round(t.x - (x0 + x1) / 2 + (lastPointer ? 0 : pasteShift)), dy = Math.round(t.y - (y0 + y1) / 2 + (lastPointer ? 0 : pasteShift));
-  const map = new Map(); selected.clear(); selEdge = null;
-  for (const o of c.items) {
-    if (!defaults(o.type)) continue;
-    const copy = { ...o }; delete copy.id; delete copy.z; delete copy.x; delete copy.y;
-    const n = addItem(o.type, o.x + dx, o.y + dy, copy); map.set(o.id, n.id); selected.add(n.id);
-  }
-  for (const e of c.edges || []) if (map.has(e.from) && map.has(e.to)) addEdge(map.get(e.from), map.get(e.to), e.label || '', edgeExtra(e));
-  selChanged(); dirty();
-  return true;
-}
 document.addEventListener('paste', e => {
   if (editing || isTyping()) return;
   const dt = e.clipboardData; if (!dt) return;
-  // сначала — наши блоки (из этой вкладки, другого окна или другой доски)
-  let c = null;
-  try { const raw = dt.getData(CLIP_MIME); if (raw) c = JSON.parse(raw); } catch {}
-  const plain = (dt.getData('text/plain') || '').trim();
-  if (!c && plain && clipMem && plain === clipText.trim()) c = clipMem;
-  if (!c && plain) { try { const st = JSON.parse(localStorage.getItem('razvilka.clip') || 'null'); if (st && plain === String(st.text).trim()) c = st.data; } catch {} }
-  if (c && pasteBlocks(c)) { e.preventDefault(); return; }
   const url = imageUrlFrom(dt);
   if (url) { e.preventDefault(); addImageFromUrl(url, viewCenterWorld()); return; }
   const txt = (dt.getData('text/plain') || '').trim();
@@ -877,7 +782,7 @@ function duplicateSelection() {
     const o = items.get(id); const copy = clean(o); delete copy.id; delete copy.z; delete copy.x; delete copy.y;
     const c = addItem(o.type, o.x + 30, o.y + 30, copy); map.set(id, c.id);
   }
-  for (const e of [...edges.values()]) if (map.has(e.from) && map.has(e.to)) addEdge(map.get(e.from), map.get(e.to), e.label, edgeExtra(e));
+  for (const e of [...edges.values()]) if (map.has(e.from) && map.has(e.to)) addEdge(map.get(e.from), map.get(e.to), e.label);
   selected.clear(); for (const v of map.values()) selected.add(v); selChanged();
 }
 const isTyping = () => { const a = document.activeElement; return a && (/^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName) || a.isContentEditable); };
@@ -900,10 +805,9 @@ document.addEventListener('keydown', e => {
   if (e.key === 'Delete' || e.key === 'Backspace') { e.preventDefault(); deleteSelection(); return; }
   if (e.key === 'Enter' && selected.size === 1) { e.preventDefault(); startEdit([...selected][0]); return; }
   if (MOBILE) return;
-  const map = { KeyC: ['card'], KeyT: ['text'], KeyN: ['note'], KeyR: ['callout', { variant: 'remark' }], KeyK: ['callout', { variant: 'check' }], KeyZ: ['zone'] };
+  const map = { KeyC: ['card'], KeyT: ['text'], KeyN: ['note'], KeyR: ['callout', { variant: 'remark' }], KeyZ: ['zone'] };
   if (map[e.code]) { e.preventDefault(); const [t, pr] = map[e.code]; const wp = viewCenterWorld(); createAt(t, t === 'zone' ? { x: wp.x - 40, y: wp.y - 30 } : wp, pr); return; }
   if (e.code === 'KeyI') { e.preventDefault(); askImage(viewCenterWorld()); }
-  if (e.code === 'KeyH') { e.preventDefault(); hideAllSpoilers(); }
 });
 
 // ================= Панель форматирования =================
@@ -912,6 +816,17 @@ function selItems() { return [...selected].map(id => items.get(id)).filter(Boole
 function applyAll(fn, filter = () => true) {
   const list = selItems().filter(filter); if (!list.length) return;
   commit(); for (const it of list) { fn(it); touch(it); } dirty(); renderFmt();
+}
+function formatSelection(command, fallback, filter) {
+  const sel = getSelection();
+  if (editing && sel && !sel.isCollapsed && editing.el.contains(sel.anchorNode) && editing.el.contains(sel.focusNode)) {
+    editing.el.focus();
+    document.execCommand(command, false);
+    syncEditText(); editing.measure = true; contentChanged = true;
+    setSaveState('Сохранение…', 'busy'); scheduleSave(800); schedule();
+    return;
+  }
+  applyAll(fallback, filter);
 }
 function btn(html, title, fn, cls = '') {
   const b = document.createElement('button'); b.className = 'tb ' + cls; b.innerHTML = html; b.title = title;
@@ -971,9 +886,9 @@ function renderFmt() {
       btn('−', 'Меньше', () => applyAll(it => { it.size = clamp(it.size - 2, 10, 96); }, onlyText)),
       size,
       btn('+', 'Больше', () => applyAll(it => { it.size = clamp(it.size + 2, 10, 96); }, onlyText)),
-      btn('B', 'Жирный', () => applyAll(it => { it.bold = !t0.bold; }, onlyText), t0.bold ? 'on' : ''),
-      btn('I', 'Курсив', () => applyAll(it => { it.italic = !t0.italic; }, onlyText), 'i ' + (t0.italic ? 'on' : '')),
-      btn('U', 'Подчёркнутый', () => applyAll(it => { it.underline = !t0.underline; }, onlyText), 'u ' + (t0.underline ? 'on' : '')),
+      btn('B', 'Жирный', () => formatSelection('bold', it => { it.bold = !t0.bold; }, onlyText), t0.bold ? 'on' : ''),
+      btn('I', 'Курсив', () => formatSelection('italic', it => { it.italic = !t0.italic; }, onlyText), 'i ' + (t0.italic ? 'on' : '')),
+      btn('U', 'Подчёркнутый', () => formatSelection('underline', it => { it.underline = !t0.underline; }, onlyText), 'u ' + (t0.underline ? 'on' : '')),
       btn(`<span class="dot" style="background:${t0.color || (t0.type === 'note' ? '#1d1f24' : 'var(--text)')}"></span>`, 'Цвет текста',
         () => showSwatches(TEXT_COLORS, t0.color, c => applyAll(it => { it.color = c; }, onlyText))),
       ...['left', 'center', 'right'].map(a => btn(alignIcon(a), { left: 'Влево', center: 'По центру', right: 'Вправо' }[a],
@@ -985,23 +900,11 @@ function renderFmt() {
   if (allType('zone')) fmt.append(btn(`<span class="dot" style="background:${first.color}"></span>`, 'Цвет зоны',
     () => showSwatches(ZONE_COLORS, first.color, c => applyAll(it => { it.color = c; }, it => it.type === 'zone'))));
   if (allType('image') && list.length === 1) fmt.append(
-    btn('↗', 'Открыть оригинал', () => openExternal(first.src)),
+    btn('↗', 'Открыть оригинал', () => window.open(first.src, '_blank', 'noopener')),
     btn('1:1', 'Исходные пропорции', () => { const el = itemEls.get(first.id)?.querySelector('img'); if (el && el.naturalWidth) applyAll(it => { it.h = Math.round(it.w * el.naturalHeight / el.naturalWidth); }); }),
   );
-  if (!MOBILE && list.some(it => it.type === 'card' && paraList(it.text).some(p => CHECK_RE.test(p))))
-    fmt.append(btn('🎲', 'Вынести проверки на поля (со стрелкой в нужный абзац)', () => {
-      commit(); const n = extractChecks(list.filter(it => it.type === 'card'), { measure: estH });
-      if (n) { dirty(); toast('Вынесено проверок: ' + n, 2000); } else { undoStack.pop(); updateUI(); toast('Все проверки уже вынесены', 2000); }
-    }));
   if (!MOBILE && alignPlan()) fmt.append(btn(ALIGN_ICON, 'Выровнять / центрировать', ev => showAlignMenu(ev.currentTarget)));
   if (TEXT_TYPES.has(first.type) || first.type === 'zone') fmt.append(btn('✎', 'Редактировать текст', () => startEdit(first.id)));
-  const spoAble = list.filter(it => it.type !== 'zone');
-  if (spoAble.length) {
-    const allSpo = spoAble.every(it => it.spoiler);
-    fmt.append(btn('<svg viewBox="0 0 24 24"><path d="M3 3l18 18"/><path d="M10.6 5.1A10 10 0 0 1 12 5c5 0 9 4.5 10 7a13 13 0 0 1-3.2 4.2M6.6 6.6A13 13 0 0 0 2 12c1 2.5 5 7 10 7a9.8 9.8 0 0 0 5.4-1.6"/><path d="M9.9 9.9a3 3 0 0 0 4.2 4.2"/></svg>',
-      allSpo ? 'Убрать спойлер' : 'Спойлер — скрыть от игроков (H — скрыть все открытые)',
-      () => applyAll(it => { it.spoiler = !allSpo; if (allSpo) revealed.delete(it.id); }, it => it.type !== 'zone'), allSpo ? 'on' : ''));
-  }
   fmt.append(btn('<svg viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg>', 'Удалить', deleteSelection));
   fmt.classList.remove('hidden');
 }
@@ -1010,74 +913,6 @@ function alignIcon(a) {
   return `<svg viewBox="0 0 24 24"><path d="${l}"/></svg>`;
 }
 function rebuildAdj() { adj.clear(); for (const e of edges.values()) adjAdd(e); }
-
-// ================= Проверки на полях: стрелка-указатель в абзац сцены =================
-// Абзацы текста карточки — куски, разделённые пустой строкой.
-function paraStarts(text) {
-  const res = [], re = /\n{2,}/g; let pos = 0, m;
-  text = String(text || '');
-  while ((m = re.exec(text))) { if (text.slice(pos, m.index).trim()) res.push(pos); pos = m.index + m[0].length; }
-  if (text.slice(pos).trim()) res.push(pos);
-  return res;
-}
-const paraList = text => String(text || '').split(/\n{2,}/).filter(p => p.trim());
-// Вертикальная середина первой строки каждого абзаца — в координатах карточки.
-function paraYFromEl(el, it, scale) {
-  const f = el.querySelector('.ctext'); const node = f && f.firstChild;
-  if (!node || node.nodeType !== 3 || !f.offsetHeight) return null;
-  const base = el.getBoundingClientRect().top, len = node.length;
-  return paraStarts(it.text).map(st => {
-    if (st >= len) return null;
-    const r = document.createRange(); r.setStart(node, st); r.setEnd(node, Math.min(st + 1, len));
-    const rc = r.getClientRects()[0] || r.getBoundingClientRect();
-    return rc ? (rc.top - base + rc.height / 2) / scale : null;
-  });
-}
-function anchorIndex(card, e) {
-  const ps = paraList(card.text);
-  if (e.anchorText) { const k = ps.findIndex(p => p.trim().startsWith(e.anchorText)); if (k >= 0) return k; }
-  return Math.max(0, Math.min(ps.length - 1, e.anchor | 0));
-}
-function pinGeo(a, b, e) {
-  const k = anchorIndex(b, e), py = b._paraY && b._paraY[k] != null ? b.y + b._paraY[k] : b.y + Math.min(b.h / 2, 40);
-  const acx = a.x + a.w / 2, left = acx < b.x + b.w / 2;
-  const p2x = left ? b.x : b.x + b.w, p1x = left ? a.x + a.w : a.x, p1y = a.y + Math.min(a.h / 2, 26);
-  const dx = Math.max(30, Math.abs(p2x - p1x) / 2) * (left ? 1 : -1);
-  return { d: `M${r1(p1x)},${r1(p1y)} C${r1(p1x + dx)},${r1(p1y)} ${r1(p2x - dx)},${r1(py)} ${r1(p2x)},${r1(py)}`, mx: 0, my: 0 };
-}
-// Абзац под курсором при отпускании стрелки на карточке.
-function paraAtPoint(card, clientX, clientY) {
-  let node = null, off = 0;
-  if (document.caretRangeFromPoint) { const r = document.caretRangeFromPoint(clientX, clientY); if (r) { node = r.startContainer; off = r.startOffset; } }
-  else if (document.caretPositionFromPoint) { const p = document.caretPositionFromPoint(clientX, clientY); if (p) { node = p.offsetNode; off = p.offset; } }
-  const el = itemEls.get(card.id), f = el && el.querySelector('.ctext');
-  if (!node || !f || !f.contains(node)) return null;
-  const starts = paraStarts(card.text); let k = 0;
-  for (let i = 0; i < starts.length; i++) if (off >= starts[i]) k = i;
-  return k;
-}
-const CHECK_RE = /^\s*(🎲|⚡|Проверка:|Спасбросок)/;
-// Вынести абзацы-проверки сцены на поля: блок слева на уровне абзаца + стрелка в этот абзац.
-function extractChecks(cards, opt = {}) {
-  const W = opt.width || 250, GAP = opt.gap || 70; let made = 0;
-  for (const c of cards) {
-    if (c.type !== 'card') continue;
-    const ps = paraList(c.text);
-    const have = new Set([...(adj.get(c.id) || [])].map(id => edges.get(id)).filter(e => e && e.kind === 'pin' && e.to === c.id).map(e => e.anchorText));
-    let py = opt.paraY ? opt.paraY(c) : (c._paraY || null), bottom = -Infinity;
-    ps.forEach((p, k) => {
-      if (!CHECK_RE.test(p)) return;
-      const anchorText = p.trim().slice(0, 40);
-      if (have.has(anchorText)) return;
-      const yWant = c.y + (py && py[k] != null ? py[k] : 30 + k * 40) - 22;
-      const it = addItem('callout', c.x - W - GAP, Math.max(yWant, bottom + 12), { variant: 'check', w: W, text: p.trim().replace(/^Проверка:\s*/, '🎲 ') });
-      it.h = opt.measure ? opt.measure(it) : 60; bottom = it.y + it.h;
-      const e = addEdge(it.id, c.id, ''); if (e) { e.kind = 'pin'; e.anchor = k; e.anchorText = anchorText; }
-      made++;
-    });
-  }
-  return made;
-}
 
 // ================= Выравнивание =================
 const ALIGN_ICON = '<svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2"/><path d="M12 8v8M8 12h8"/></svg>';
@@ -1162,82 +997,6 @@ function setTheme(t) {
 function toggleTheme() { setTheme(document.documentElement.dataset.theme === 'light' ? 'dark' : 'light'); }
 { let t = 'dark'; try { t = localStorage.getItem('razvilka.theme') || 'dark'; } catch {} setTheme(t); }
 
-// ================= Акцентный цвет =================
-const ACCENTS = [
-  ['Золото (по умолчанию)', ''], ['Оранжевый', '#f08a3c'], ['Красный', '#e5484d'], ['Розовый', '#ec6fb4'],
-  ['Фиолетовый', '#9b7bf5'], ['Синий', '#4f8ff7'], ['Бирюзовый', '#2fb5a8'], ['Зелёный', '#5fbf5a'],
-];
-function setAccent(c) {
-  const root = document.documentElement.style;
-  if (!c) { root.removeProperty('--accent'); root.removeProperty('--on-accent'); }
-  else {
-    root.setProperty('--accent', c);
-    // текст на акцентных кнопках — тёмный на светлых цветах, белый на тёмных
-    const n = parseInt(c.slice(1), 16), r = n >> 16 & 255, g = n >> 8 & 255, b = n & 255;
-    const lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
-    root.setProperty('--on-accent', lum > 0.6 ? '#111' : '#fff');
-  }
-  try { c ? localStorage.setItem('razvilka.accent', c) : localStorage.removeItem('razvilka.accent'); } catch {}
-}
-{ let a = ''; try { a = localStorage.getItem('razvilka.accent') || ''; } catch {} if (/^#[0-9a-f]{6}$/i.test(a)) setAccent(a); }
-function accentMenu(btnEl) {
-  const r = btnEl.getBoundingClientRect();
-  let cur = ''; try { cur = localStorage.getItem('razvilka.accent') || ''; } catch {}
-  const entries = ACCENTS.map(([label, c]) => ({ label: (c === cur ? '✓ ' : '') + label, mk: c || '#f0c060', fn: () => setAccent(c) }));
-  entries.push({ label: 'Свой цвет…', mk: 'conic-gradient(red, yellow, lime, cyan, blue, magenta, red)', fn: () => colorPicker(btnEl, cur || '#f0c060') });
-  showMenu(r.left, r.bottom + 6, entries, 'Акцентный цвет');
-  for (const m of menu.querySelectorAll('.mk')) { m.classList.add('round'); if (m.style.background.startsWith('conic')) m.style.background = 'conic-gradient(red, yellow, lime, cyan, blue, magenta, red)'; }
-}
-// Своя палитра: ползунки оттенка, насыщенности и яркости + код цвета. Работает и на телефоне.
-const hsl2hex = (h, s, l) => {
-  s /= 100; l /= 100; const k = n => (n + h / 30) % 12, a = s * Math.min(l, 1 - l);
-  const f = n => Math.round(255 * (l - a * Math.max(-1, Math.min(k(n) - 3, 9 - k(n), 1)))).toString(16).padStart(2, '0');
-  return '#' + f(0) + f(8) + f(4);
-};
-function hex2hsl(hex) {
-  const n = parseInt(hex.slice(1), 16); let r = (n >> 16 & 255) / 255, g = (n >> 8 & 255) / 255, b = (n & 255) / 255;
-  const mx = Math.max(r, g, b), mn = Math.min(r, g, b), l = (mx + mn) / 2; let h = 0, s = 0;
-  if (mx !== mn) { const d = mx - mn; s = l > .5 ? d / (2 - mx - mn) : d / (mx + mn);
-    h = mx === r ? (g - b) / d + (g < b ? 6 : 0) : mx === g ? (b - r) / d + 2 : (r - g) / d + 4; h *= 60; }
-  return [Math.round(h), Math.round(s * 100), Math.round(l * 100)];
-}
-function colorPicker(anchorEl, start) {
-  if (popClose) popClose(null);
-  const before = (() => { try { return localStorage.getItem('razvilka.accent') || ''; } catch { return ''; } })();
-  let [h, sat, lig] = hex2hsl(start);
-  const pop = document.createElement('div'); pop.className = 'pop from-top cpick';
-  pop.innerHTML = `<div class="pop-title">Свой цвет</div>
-    <div class="cp-prev"><span class="cp-sw"></span><input class="pop-input cp-hex" maxlength="7" spellcheck="false"></div>
-    <label class="pop-lab">Оттенок<input type="range" class="cp-r cp-h" min="0" max="360"></label>
-    <label class="pop-lab">Насыщенность<input type="range" class="cp-r cp-s" min="20" max="100"></label>
-    <label class="pop-lab">Яркость<input type="range" class="cp-r cp-l" min="30" max="75"></label>
-    <div class="pop-btns"><button class="btn ghost cp-cancel">Отмена</button><button class="btn primary cp-ok">Готово</button></div><div class="pop-arrow"></div>`;
-  document.body.append(pop);
-  const $p = q => pop.querySelector(q), hexIn = $p('.cp-hex'), rh = $p('.cp-h'), rs = $p('.cp-s'), rl = $p('.cp-l');
-  const paint = (fromHex) => {
-    const hex = hsl2hex(h, sat, lig);
-    $p('.cp-sw').style.background = hex; if (!fromHex) hexIn.value = hex;
-    rh.value = h; rs.value = sat; rl.value = lig;
-    rs.style.background = `linear-gradient(90deg, ${hsl2hex(h, 20, lig)}, ${hsl2hex(h, 100, lig)})`;
-    rl.style.background = `linear-gradient(90deg, ${hsl2hex(h, sat, 30)}, ${hsl2hex(h, sat, 75)})`;
-    setAccent(hex);
-  };
-  rh.oninput = () => { h = +rh.value; paint(); }; rs.oninput = () => { sat = +rs.value; paint(); }; rl.oninput = () => { lig = +rl.value; paint(); };
-  hexIn.oninput = () => { const v = hexIn.value.trim(); if (/^#?[0-9a-f]{6}$/i.test(v)) { [h, sat, lig] = hex2hsl(v[0] === '#' ? v : '#' + v); paint(true); } };
-  paint();
-  const r = anchorEl.getBoundingClientRect(), pw = pop.offsetWidth;
-  const x = clamp(r.left + r.width / 2 - pw / 2, 8, innerWidth - pw - 8);
-  pop.style.left = x + 'px'; pop.style.top = (r.bottom + 12) + 'px';
-  $p('.pop-arrow').style.left = clamp(r.left + r.width / 2 - x - 7, 12, pw - 26) + 'px';
-  requestAnimationFrame(() => pop.classList.add('show'));
-  const close = keep => { if (!pop.isConnected) return; pop.remove(); document.removeEventListener('pointerdown', outside, true); popClose = null; if (!keep) setAccent(before); };
-  const outside = e => { if (!pop.contains(e.target)) close(true); };
-  setTimeout(() => document.addEventListener('pointerdown', outside, true), 0);
-  $p('.cp-ok').onclick = () => close(true); $p('.cp-cancel').onclick = () => close(false);
-  pop.addEventListener('keydown', e => { if (e.key === 'Escape') { e.stopPropagation(); close(false); } if (e.key === 'Enter') close(true); });
-  popClose = () => close(true);
-}
-
 // ================= Справка =================
 function toggleHelp(force) {
   const h = $('#help'), show = force !== undefined ? force : h.classList.contains('hidden');
@@ -1275,7 +1034,7 @@ function showMenu(x, y, entries, title) {
 }
 function hideMenu() { menu.classList.add('hidden'); }
 document.addEventListener('pointerdown', e => {
-  if (!menu.contains(e.target) && !e.target.closest('.more') && !e.target.closest('[data-act="insert"]') && !e.target.closest('[data-act="accent"]')) hideMenu();
+  if (!menu.contains(e.target) && !e.target.closest('.more') && !e.target.closest('[data-act="insert"]')) hideMenu();
   if (!swatches.contains(e.target) && !fmt.contains(e.target)) hideSwatches();
 }, true);
 
@@ -1285,7 +1044,7 @@ function closeSearch() { $('#searchBox').classList.add('hidden'); $('#searchInpu
 function runSearch(q) {
   q = q.trim().toLowerCase(); searchSet = new Set(); searchHits = []; searchIdx = -1;
   if (q) for (const it of items.values()) {
-    const t = [it.title, it.text, it.label].filter(Boolean).join('\n').toLowerCase();
+    const t = [richTextPlain(it.title), richTextPlain(it.text), richTextPlain(it.label)].filter(Boolean).join('\n').toLowerCase();
     if (t.includes(q)) { searchSet.add(it.id); searchHits.push(it.id); }
   }
   $('#searchCount').textContent = q ? String(searchHits.length) : '';
@@ -1335,87 +1094,22 @@ function row(depth, icon, name, cur, onClick, onMore) {
   r.querySelector('.more').addEventListener('click', e => { e.stopPropagation(); onMore(e); });
   return r;
 }
-// ================= Своё окошко рядом с кнопкой (вместо браузерных prompt/confirm) =================
-let popClose = null;
-function anchorRect(a) { if (!a) return null; if (a.getBoundingClientRect) return a.getBoundingClientRect(); return a; }
-// opt: { anchor, title, message, value, placeholder, ok, danger, where: { value, exclude }, input: false }
-function popAsk(opt) {
-  if (popClose) popClose(null);
-  return new Promise(resolve => {
-    const pop = document.createElement('div'); pop.className = 'pop';
-    const head = document.createElement('div'); head.className = 'pop-title'; head.textContent = opt.title || ''; pop.append(head);
-    if (opt.message) { const m = document.createElement('div'); m.className = 'pop-msg'; m.textContent = opt.message; pop.append(m); }
-    let inp = null, sel = null;
-    if (opt.input !== false) {
-      inp = document.createElement('input'); inp.className = 'pop-input'; inp.value = opt.value || ''; inp.placeholder = opt.placeholder || '';
-      inp.spellcheck = false; pop.append(inp);
-    }
-    if (opt.where) {
-      const lab = document.createElement('label'); lab.className = 'pop-lab'; lab.textContent = 'Где создать';
-      sel = document.createElement('select'); sel.className = 'pop-input';
-      sel.add(new Option('⌂ Корень (без папки)', ''));
-      for (const f of [...ws.folders].sort((a, b) => boardPath({ folder: a.id }).join('/').localeCompare(boardPath({ folder: b.id }).join('/'), 'ru'))) {
-        if (opt.where.exclude && isInside(f.id, opt.where.exclude)) continue;
-        sel.add(new Option('📁 ' + boardPath({ folder: f.id }).join(' / '), f.id, false, f.id === opt.where.value));
-      }
-      lab.append(sel); pop.append(lab);
-    }
-    const row = document.createElement('div'); row.className = 'pop-btns';
-    const cancel = document.createElement('button'); cancel.className = 'btn ghost'; cancel.textContent = 'Отмена';
-    const ok = document.createElement('button'); ok.className = 'btn ' + (opt.danger ? 'danger' : 'primary'); ok.textContent = opt.ok || 'Готово';
-    row.append(cancel, ok); pop.append(row);
-    const arrow = document.createElement('div'); arrow.className = 'pop-arrow'; pop.append(arrow);
-    document.body.append(pop);
-    // позиция: справа от того, откуда вызвали; если не влезает — снизу
-    const r = anchorRect(opt.anchor) || { left: innerWidth / 2 - 150, right: innerWidth / 2 - 150, top: 120, bottom: 120, height: 0, width: 0 };
-    const pw = pop.offsetWidth, ph = pop.offsetHeight;
-    let x = r.right + 14, y = r.top + r.height / 2 - 28, side = 'left';
-    if (x + pw > innerWidth - 8) { x = Math.max(8, Math.min(r.left, innerWidth - pw - 8)); y = r.bottom + 12; side = 'top'; }
-    y = clamp(y, 8, innerHeight - ph - 8);
-    pop.style.left = x + 'px'; pop.style.top = y + 'px'; pop.classList.add('from-' + side);
-    if (side === 'left') arrow.style.top = clamp(r.top + r.height / 2 - y - 7, 12, ph - 26) + 'px';
-    else arrow.style.left = clamp(r.left + r.width / 2 - x - 7, 12, pw - 26) + 'px';
-    requestAnimationFrame(() => pop.classList.add('show'));
-    const done = v => {
-      if (!pop.isConnected) return;
-      pop.remove(); document.removeEventListener('pointerdown', outside, true); popClose = null; resolve(v);
-    };
-    const submit = () => {
-      const v = inp ? inp.value.trim() : true;
-      if (inp && !v) { inp.classList.add('bad'); inp.focus(); return; }
-      done({ value: v, folder: sel ? (sel.value || null) : undefined });
-    };
-    const outside = e => { if (!pop.contains(e.target)) done(null); };
-    setTimeout(() => document.addEventListener('pointerdown', outside, true), 0);
-    pop.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); submit(); } if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); done(null); } });
-    ok.addEventListener('click', submit); cancel.addEventListener('click', () => done(null));
-    popClose = done;
-    setTimeout(() => { if (inp) { inp.focus(); inp.select(); } else ok.focus(); }, 30);
-  });
-}
-// окошко от кнопок боковой панели — сразу за её правым краем, на уровне кнопки
-const sideAnchor = el => { const r = el.getBoundingClientRect(), sb = sidebar.getBoundingClientRect(); return { left: r.left, right: Math.max(r.right, sb.right - 4), top: r.top, bottom: r.bottom, width: r.width, height: r.height }; };
-const rowOf = ev => { const el = ev && ev.target && ev.target.closest ? (ev.target.closest('.row') || ev.target) : null; return el && sidebar.contains(el) ? sideAnchor(el) : el; };
-
 function folderMenu(f, ev) {
-  const at = rowOf(ev);
   showMenu(ev.clientX, ev.clientY, [
-    { label: 'Новая доска здесь', fn: () => newBoard(f.id, undefined, at) },
-    { label: 'Новая папка внутри', fn: () => newFolder(f.id, at) },
-    { label: 'Переименовать', fn: async () => { const r = await popAsk({ anchor: at, title: 'Переименовать папку', value: f.name, ok: 'Сохранить' }); if (r) { f.name = r.value; saveWs(); renderTree(); renderCrumb(); } } },
+    { label: 'Новая доска здесь', fn: () => newBoard(f.id) },
+    { label: 'Новая папка внутри', fn: () => newFolder(f.id) },
+    { label: 'Переименовать', fn: () => { const n = prompt('Название папки', f.name); if (n && n.trim()) { f.name = n.trim(); saveWs(); renderTree(); renderCrumb(); } } },
     { label: 'Переместить в…', fn: () => moveMenu(ev, f.id, p => { f.parent = p; }) },
-    { label: 'Удалить папку', danger: true, fn: () => deleteFolder(f, at) },
+    { label: 'Удалить папку', danger: true, fn: () => deleteFolder(f) },
   ]);
 }
 function boardMenu(b, ev) {
-  const at = rowOf(ev);
   showMenu(ev.clientX, ev.clientY, [
-    { label: 'Переименовать', fn: async () => { const r = await popAsk({ anchor: at, title: 'Переименовать доску', value: b.name, ok: 'Сохранить' }); if (r) { b.name = r.value; saveWs(); renderTree(); renderCrumb(); } } },
+    { label: 'Переименовать', fn: () => { const n = prompt('Название доски', b.name); if (n && n.trim()) { b.name = n.trim(); saveWs(); renderTree(); renderCrumb(); } } },
     { label: 'Переместить в…', fn: () => moveMenu(ev, null, p => { b.folder = p; }) },
     { label: 'Дублировать', fn: () => duplicateBoard(b) },
     { label: 'Экспорт доски (.json)', fn: () => exportBoard(b) },
-    { label: 'Экспорт в Word (.docx)', fn: async () => { if (b.id !== boardId) await openBoard(b.id); exportDocx(); } },
-    { label: 'Удалить доску', danger: true, fn: () => deleteBoard(b, at) },
+    { label: 'Удалить доску', danger: true, fn: () => deleteBoard(b) },
   ]);
 }
 function isInside(folderId, maybeParent) { let f = ws.folders.find(x => x.id === folderId); while (f) { if (f.id === maybeParent) return true; f = ws.folders.find(x => x.id === f.parent); } return false; }
@@ -1427,20 +1121,15 @@ function moveMenu(ev, selfFolder, apply) {
   }
   setTimeout(() => showMenu(ev.clientX, ev.clientY, opts, 'Куда переместить'), 0);
 }
-async function newFolder(parent = null, anchor) {
-  const r = await popAsk({ anchor, title: 'Новая папка', value: 'Новая папка', placeholder: 'Например: Партия 2', ok: 'Создать', where: { value: parent } });
-  if (!r) return; parent = r.folder;
-  ws.folders.push({ id: uid(), name: r.value, parent, open: true });
+function newFolder(parent = null) {
+  const n = prompt('Название папки', 'Новая папка'); if (!n || !n.trim()) return;
+  ws.folders.push({ id: uid(), name: n.trim(), parent, open: true });
   if (parent) { const p = ws.folders.find(f => f.id === parent); if (p) p.open = true; }
   saveWs(); renderTree();
 }
-async function newBoard(folder = undefined, name, anchor) {
+async function newBoard(folder = undefined, name) {
   if (folder === undefined) { const cur = ws.boards.find(b => b.id === boardId); folder = cur ? cur.folder : null; }
-  if (!name) {
-    const r = await popAsk({ anchor, title: 'Новая доска', value: 'Новая доска', placeholder: 'Например: Сценарий, Карта связей', ok: 'Создать', where: { value: folder } });
-    if (!r) return; name = r.value; folder = r.folder;
-  }
-  if (!name || !name.trim()) return;
+  name = name || prompt('Название доски', 'Новая доска'); if (!name || !name.trim()) return;
   const id = uid();
   ws.boards.push({ id, name: name.trim(), folder, updated: Date.now() });
   await DB.put('boards', { id, items: [], edges: [], view: null });
@@ -1453,8 +1142,8 @@ async function duplicateBoard(b) {
   ws.boards.push({ id, name: b.name + ' (копия)', folder: b.folder, updated: Date.now() });
   await DB.put('boards', { ...d, id }); await saveWs(); renderTree();
 }
-async function deleteBoard(b, anchor) {
-  if (!await popAsk({ anchor, title: 'Удалить доску?', message: `«${b.name}» удалится вместе со всем содержимым. Отменить это будет нельзя.`, input: false, ok: 'Удалить', danger: true })) return;
+async function deleteBoard(b) {
+  if (!confirm(`Удалить доску «${b.name}»? Отменить это будет нельзя.`)) return;
   ws.boards = ws.boards.filter(x => x.id !== b.id); await DB.del('boards', b.id);
   if (b.id === boardId) {
     boardId = null;
@@ -1462,11 +1151,11 @@ async function deleteBoard(b, anchor) {
   }
   await saveWs(); renderTree();
 }
-async function deleteFolder(f, anchor) {
+async function deleteFolder(f) {
   const ids = new Set([f.id]); let grew = true;
   while (grew) { grew = false; for (const x of ws.folders) if (x.parent && ids.has(x.parent) && !ids.has(x.id)) { ids.add(x.id); grew = true; } }
   const boards = ws.boards.filter(b => ids.has(b.folder));
-  if (!await popAsk({ anchor, title: 'Удалить папку?', message: boards.length ? `«${f.name}» удалится вместе с досками внутри (${boards.length}). Отменить это будет нельзя.` : `Папка «${f.name}» пустая.`, input: false, ok: 'Удалить', danger: true })) return;
+  if (!confirm(boards.length ? `Удалить папку «${f.name}» вместе с досками (${boards.length})? Отменить будет нельзя.` : `Удалить пустую папку «${f.name}»?`)) return;
   for (const b of boards) await DB.del('boards', b.id);
   ws.boards = ws.boards.filter(b => !ids.has(b.folder)); ws.folders = ws.folders.filter(x => !ids.has(x.id));
   if (!ws.boards.find(b => b.id === boardId)) { boardId = null; if (ws.boards.length) await openBoard(ws.boards[0].id); else await newBoard(null, 'Новая доска'); }
@@ -1491,7 +1180,10 @@ function toggleSidebar(force) {
 
 // ================= Экспорт / импорт =================
 function download(name, obj) {
-  return saveBlob(name, new Blob([JSON.stringify(obj)], { type: 'application/json' }), 'json', 'Развилка (JSON)');
+  const blob = new Blob([JSON.stringify(obj)], { type: 'application/json' });
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob);
+  a.download = name.replace(/[\\/:*?"<>|]+/g, '_') + '.json';
+  document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 3000);
 }
 async function exportBoard(b) {
   if (b.id === boardId) await saveNow();
@@ -1505,12 +1197,7 @@ async function exportAll() {
 }
 $('#importFile').addEventListener('change', async e => {
   const file = e.target.files[0]; e.target.value = ''; if (!file) return;
-  let d; try { d = parseLoose(await file.text()); } catch { importMode = 'add'; toast('Файл не читается как JSON'); return; }
-  if (importMode === 'restore') {
-    importMode = 'add';
-    if (d.kind === 'workspace' && d.ws && Array.isArray(d.boards)) return restoreWorkspace(d);
-    toast('Это не резервная копия всей кампании (нужен файл «Развилка — кампания.json» или «бэкап»)', 6000); return;
-  }
+  let d; try { d = parseLoose(await file.text()); } catch { toast('Файл не читается как JSON'); return; }
   try {
     if (d.kind === 'workspace' && d.ws && Array.isArray(d.boards)) {
       // добавляем как отдельную папку, ничего не затирая
@@ -1559,328 +1246,89 @@ function prepareBoard(d) {
   const eds = [];
   for (const e of d.edges || []) {
     if (!e) continue; const from = String(e.from), to = String(e.to);
-    if (ids.has(from) && ids.has(to) && from !== to) eds.push({ id: e.id ? String(e.id) : uid(), from, to, label: e.label ? String(e.label) : '', ...(e.kind === 'pin' ? { kind: 'pin', anchor: +e.anchor || 0, anchorText: e.anchorText ? String(e.anchorText) : '' } : {}) });
+    if (ids.has(from) && ids.has(to) && from !== to) eds.push({ id: e.id ? String(e.id) : uid(), from, to, label: e.label ? String(e.label) : '' });
   }
   const needs = list.some(i => typeof i.x !== 'number' || typeof i.y !== 'number');
-  if (needs) autoLayout(list, eds, d.layout === 'vertical' ? 'v' : 'h', d.groups || [], d.name, d.cardWidth, d.checksAside !== false);
+  if (needs) autoLayout(list, eds, d.layout === 'vertical' ? 'v' : 'h', d.groups || [], d.name);
   let z = 0;
   for (const it of list) { delete it.group; delete it.attach; it.z = it.type === 'zone' ? -1e6 + (++z) : ++z; }
   return { items: list, edges: eds };
 }
-// Точная высота блока: собираем его во временном невидимом контейнере и меряем.
-let measureHost = null;
 function estH(it) {
-  if (it.type === 'image') return it.h || 170;
-  if (it.type === 'zone') return it.h || 300;
-  if (!measureHost) { measureHost = document.createElement('div'); measureHost.style.cssText = 'position:absolute;left:-100000px;top:0;visibility:hidden;pointer-events:none'; document.body.append(measureHost); }
-  const full = { ...defaults(it.type), ...it };
-  const el = makeEl(full); fill(el, full); el.style.transform = 'none';
-  measureHost.append(el); const h = el.offsetHeight; el.remove();
-  return h || 60;
+  const lines = (s, per) => (s || '').split('\n').reduce((n, l) => n + Math.max(1, Math.ceil(l.length / per)), 0);
+  if (it.type === 'card') return 34 + 21 * lines(it.title, 22) + (it.text ? 6 + 20 * lines(it.text, 32) : 0);
+  if (it.type === 'callout') return 40 + 20 * lines(it.text, 32);
+  if (it.type === 'note') return 30 + 20 * lines(it.text, 26);
+  if (it.type === 'image') return 170;
+  return 20 + 1.4 * (it.size || 18) * lines(it.text, 30);
 }
-function measureParaY(it) {
-  estH(it); // создаёт измерительный контейнер
-  const full = { ...defaults(it.type), ...it }, el = makeEl(full); fill(el, full); el.style.transform = 'none';
-  measureHost.append(el); const r = paraYFromEl(el, full, 1); el.remove(); return r;
-}
-function autoLayout(list, eds, dir, groupsMeta, name, cardWidth, checksAside = true) {
-  const W = clamp(+cardWidth || (dir === 'v' ? 400 : 250), 180, 700), byId = new Map(list.map(i => [i.id, i]));
+function autoLayout(list, eds, dir, groupsMeta, name) {
+  const W = 250, byId = new Map(list.map(i => [i.id, i]));
   const cards = list.filter(i => i.type === 'card');
   const isCard = id => byId.get(id)?.type === 'card';
-  const grp = id => String(byId.get(id)?.group || '');
-  // Для раскладки учитываем переходы внутри руты и из общей линии в руту.
-  // Переходы между разными рутами (например «срыв → бой») рисуются, но порядок не ломают.
-  const counted = e => isCard(e.from) && isCard(e.to) && (grp(e.from) === grp(e.to) || grp(e.from) === '');
-  const out = new Map(cards.map(c => [c.id, []])), preds = new Map(cards.map(c => [c.id, []]));
-  for (const e of eds) if (counted(e)) out.get(e.from).push(e.to);
-  // ранги — длина самого длинного пути (циклы разрываем)
+  // ранги: длина самого длинного пути от начала (циклы разрываем)
+  const out = new Map(cards.map(c => [c.id, []]));
+  for (const e of eds) if (isCard(e.from) && isCard(e.to)) out.get(e.from).push(e.to);
   const state = new Map(), keep = new Map(cards.map(c => [c.id, []]));
   const dfs = u => { state.set(u, 1); for (const v of out.get(u)) { if (state.get(v) === 1) continue; keep.get(u).push(v); if (!state.get(v)) dfs(v); } state.set(u, 2); };
   for (const c of cards) if (!state.get(c.id)) dfs(c.id);
-  for (const [u, vs] of keep) for (const v of vs) preds.get(v).push(u);
-  const indeg = new Map(cards.map(c => [c.id, preds.get(c.id).length]));
+  const indeg = new Map(cards.map(c => [c.id, 0])); for (const vs of keep.values()) for (const v of vs) indeg.set(v, indeg.get(v) + 1);
   const rank = new Map(cards.map(c => [c.id, 0])), queue = cards.filter(c => !indeg.get(c.id)).map(c => c.id);
   while (queue.length) { const u = queue.shift(); for (const v of keep.get(u)) { rank.set(v, Math.max(rank.get(v), rank.get(u) + 1)); indeg.set(v, indeg.get(v) - 1); if (!indeg.get(v)) queue.push(v); } }
-  // спутники (ремарки, заметки) — к своей сцене; бесхозные — отдельно
-  const sats = new Map(), loose = [];
+  // полосы: общая линия, затем руты в порядке появления, в конце — заметки без привязки
+  const bands = [], bandOf = new Map(), slots = new Map(); // band -> Map(rank -> [items])
+  const band = name => { if (!slots.has(name)) { slots.set(name, new Map()); bands.push(name); } return slots.get(name); };
+  const put = (b, r, it) => { const m = band(b); if (!m.has(r)) m.set(r, []); m.get(r).push(it); bandOf.set(it.id, b); };
+  band('');
+  const sats = new Map(); const loose = [];
   for (const it of list) if (it.type !== 'card' && it.type !== 'zone' && it.type !== 'text') {
     if (it.attach && isCard(String(it.attach))) { const a = String(it.attach); if (!sats.has(a)) sats.set(a, []); sats.get(a).push(it); }
     else loose.push(it);
   }
-  for (const it of list) if (it.type !== 'zone' && it.type !== 'text') { it.w = W; if (it.type === 'image') it.h = Math.round(W * 0.68); }
-  const H = new Map(); const h = it => { if (!H.has(it.id)) H.set(it.id, estH(it)); return H.get(it.id); };
-  // проверки из текста сцены — отдельные блоки на полях со стрелкой в свой абзац
-  const CW = 250, CGAP = 70;
-  const checksOf = c => checksAside ? paraList(c.text).map((p, k) => [p, k]).filter(([p]) => CHECK_RE.test(p)) : [];
-  const makeChecks = c => checksOf(c).map(([p, k]) => {
-    const ch = { id: uid(), type: 'callout', ...defaults('callout'), variant: 'check', w: CW, text: p.trim().replace(/^Проверка:\s*/, '🎲 ') };
-    list.push(ch); eds.push({ id: uid(), from: ch.id, to: c.id, label: '', kind: 'pin', anchor: k, anchorText: p.trim().slice(0, 40) });
-    return [ch, k];
-  });
-  if (dir !== 'v') for (const c of cards) for (const [ch] of makeChecks(c)) { if (!sats.has(c.id)) sats.set(c.id, []); sats.get(c.id).unshift(ch); }
-  const bands = ['']; for (const c of cards) { const g = grp(c.id); if (!bands.includes(g)) bands.push(g); }
-  const bandOf = new Map(), placed = [];
-  const order = new Map(list.map((it, i) => [it.id, i]));
-  const SG = 14;
-  if (dir === 'v') {
-    // Вертикально: каждая рута — свой столбец; ремарки и заметки сцены — справа от неё, стрелки идут чисто.
-    const LG = 70, VG = 64, BANDGAP = 130, SIDE = 24;
-    const bottom = new Map(); let bandX = 0;
-    for (const b of bands) {
-      const nodes = cards.filter(c => grp(c.id) === b).sort((p, q) => rank.get(p.id) - rank.get(q.id) || order.get(p.id) - order.get(q.id));
-      if (!nodes.length) continue;
-      const laneBottom = [], laneOf = new Map();
-      const hasSats = nodes.some(n => (sats.get(n.id) || []).length);
-      const LEFT = nodes.some(n => checksOf(n).length) ? CW + CGAP : 0;
-      const pitch = LEFT + (hasSats ? W + SIDE + W + LG : W + LG);
-      for (const n of nodes) {
-        const ps = preds.get(n.id);
-        let y = 0; for (const p of ps) if (bottom.has(p)) y = Math.max(y, bottom.get(p) + VG);
-        const inBand = ps.filter(p => laneOf.has(p)).sort((p, q) => order.get(p) - order.get(q));
-        // основное продолжение (самая «дальняя» ветка) остаётся в полосе родителя, боковые ответвления — правее
-        let L = 0, mainChild = false;
-        if (inBand.length) {
-          const par = inBand[0];
-          const kids = keep.get(par).filter(v => grp(v) === b).sort((u, v) => rank.get(v) - rank.get(u) || order.get(u) - order.get(v));
-          mainChild = kids[0] === n.id;
-          L = laneOf.get(par) + (mainChild ? 0 : 1);
-        }
-        while (laneBottom[L] !== undefined && laneBottom[L] + VG > y) {
-          if (mainChild && inBand.length && L === laneOf.get(inBand[0])) { y = laneBottom[L] + VG; break; }
-          L++;
-        }
-        laneOf.set(n.id, L);
-        n.x = bandX + L * pitch + LEFT; n.y = y; placed.push(n); bandOf.set(n.id, b);
-        let cy = -Infinity;
-        const chk = makeChecks(n);
-        if (chk.length) {
-          const py = measureParaY(n);
-          for (const [ch, k] of chk) {
-            ch.x = n.x - CW - CGAP; ch.y = Math.max(y + (py && py[k] != null ? py[k] : 30) - 22, cy + 12);
-            cy = ch.y + h(ch); placed.push(ch); bandOf.set(ch.id, b);
-          }
-        }
-        let sy = y;
-        for (const s of sats.get(n.id) || []) { s.x = n.x + W + SIDE; s.y = sy; sy += h(s) + SG; placed.push(s); bandOf.set(s.id, b); }
-        const yy = Math.max(y + h(n), sy - SG, cy);
-        laneBottom[L] = yy; bottom.set(n.id, y + h(n));
-        // следующая сцена этой линии не должна заезжать на заметки справа
-        if (Math.max(sy - SG, cy) > y + h(n)) laneBottom[L] = Math.max(sy - SG, cy);
-      }
-      bandX += (Math.max(...laneOf.values()) + 1) * pitch - LG + BANDGAP;
-    }
-    let yy = 0;
-    for (const it of loose) { it.x = bandX; it.y = yy; yy += h(it) + SG + 10; placed.push(it); bandOf.set(it.id, '__loose'); }
-    if (loose.length) bands.push('__loose');
-  } else {
-    // Горизонтально: руты — полосами друг под другом.
-    const GAP = 110, ROW = 48, BAND = 130;
-    const slots = new Map();
-    const put = (b, r, it) => { if (!slots.has(b)) slots.set(b, new Map()); const m = slots.get(b); if (!m.has(r)) m.set(r, []); m.get(r).push(it); bandOf.set(it.id, b); };
-    for (const c of cards) { put(grp(c.id), rank.get(c.id), c); for (const s of sats.get(c.id) || []) put(grp(c.id), rank.get(c.id), s); }
-    loose.forEach((it, i) => put('__loose', i, it)); if (loose.length) bands.push('__loose');
+  for (const c of cards) { const b = c.group ? String(c.group) : ''; put(b, rank.get(c.id), c); for (const s of sats.get(c.id) || []) put(b, rank.get(c.id), s); }
+  loose.forEach((it, i) => put('__loose', i, it));
+  for (const it of list) if (it.type !== 'zone' && it.type !== 'text') { it.w = W; if (it.type === 'image') it.h = 170; }
+  const GAP = 110, ROW = 48, BAND = 120;
+  const placed = [];
+  if (dir === 'h') {
     let y = 0;
     for (const b of bands) {
-      const cols = slots.get(b); if (!cols || !cols.size) continue;
+      const cols = slots.get(b); if (!cols.size) continue;
       const rowH = [];
-      for (const col of cols.values()) col.forEach((it, i) => { rowH[i] = Math.max(rowH[i] || 0, h(it)); });
+      for (const col of cols.values()) col.forEach((it, i) => { rowH[i] = Math.max(rowH[i] || 0, estH(it)); });
       for (const [r, col] of cols) { let yy = y; col.forEach((it, i) => { it.x = r * (W + GAP); it.y = yy; yy += rowH[i] + ROW; placed.push(it); }); }
-      y += rowH.reduce((a, v) => a + v + ROW, 0) - ROW + BAND;
+      y += rowH.reduce((a, h) => a + h + ROW, 0) - ROW + BAND;
+    }
+  } else {
+    const maxRank = Math.max(0, ...[...slots.values()].flatMap(m => [...m.keys()]));
+    const rowH = new Array(maxRank + 1).fill(0);
+    for (const m of slots.values()) for (const [r, col] of m) for (const it of col) rowH[r] = Math.max(rowH[r], estH(it));
+    const rowY = []; let acc = 0; for (let r = 0; r <= maxRank; r++) { rowY[r] = acc; acc += rowH[r] + 90; }
+    let x = 0;
+    for (const b of bands) {
+      const m = slots.get(b); if (!m.size) continue;
+      const width = Math.max(...[...m.values()].map(c => c.length));
+      for (const [r, col] of m) col.forEach((it, i) => { it.x = x + i * (W + 40); it.y = rowY[r]; placed.push(it); });
+      x += width * (W + 40) - 40 + BAND;
     }
   }
   // зоны вокруг рут
   const meta = new Map((groupsMeta || []).map(g => [String(g.name), g]));
   let ci = 0;
   for (const b of bands) {
-    if (!b) continue;
+    if (!b || !slots.get(b).size) continue;
     const its = placed.filter(i => bandOf.get(i.id) === b); if (!its.length) continue;
     const x0 = Math.min(...its.map(i => i.x)) - 36, y0 = Math.min(...its.map(i => i.y)) - 44;
-    const x1 = Math.max(...its.map(i => i.x + i.w)) + 36, y1 = Math.max(...its.map(i => i.y + h(i))) + 36;
+    const x1 = Math.max(...its.map(i => i.x + i.w)) + 36, y1 = Math.max(...its.map(i => i.y + estH(i))) + 36;
     const g = meta.get(b), named = g && (NAMED_COLORS[g.color] || (/^#/.test(g.color || '') && g.color));
     list.push({ id: uid(), type: 'zone', ...defaults('zone'), x: x0, y: y0, w: x1 - x0, h: y1 - y0,
       color: b === '__loose' ? '#9aa1ad' : named || ZONE_COLORS[[2, 0, 6, 1, 4, 5, 3][ci++ % 7]], label: b === '__loose' ? 'Без привязки' : b });
   }
   // заголовок и свободный текст — сверху
-  let top = Math.min(0, ...placed.map(i => i.y)) - 80;
+  let top = Math.min(0, ...placed.map(i => i.y)) - 70;
   const texts = list.filter(i => i.type === 'text' && (typeof i.x !== 'number' || typeof i.y !== 'number'));
   if (name && !texts.length) { const t = { id: uid(), type: 'text', ...defaults('text'), text: String(name), size: 40, bold: true, font: 'serif', w: 900 }; list.push(t); texts.push(t); }
-  for (const t of texts.reverse()) { t.w = t.w || 900; top -= h(t) + 10; t.x = 0; t.y = top; }
-}
-
-// ================= Экспорт доски в Word (.docx) =================
-// Собираем документ сами: .docx — это zip с XML внутри. Без библиотек и интернета.
-const CRC_T = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
-const crc32 = b => { let c = 0xFFFFFFFF; for (let i = 0; i < b.length; i++) c = CRC_T[(c ^ b[i]) & 0xFF] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; };
-function zipStore(files) { // files: [{name, text}] → Blob (zip без сжатия)
-  const enc = new TextEncoder(), parts = [], central = []; let off = 0;
-  for (const f of files) {
-    const name = enc.encode(f.name), data = enc.encode(f.text), crc = crc32(data);
-    const h = new DataView(new ArrayBuffer(30));
-    h.setUint32(0, 0x04034b50, true); h.setUint16(4, 20, true); h.setUint16(6, 0x0800, true); h.setUint16(8, 0, true);
-    h.setUint32(14, crc, true); h.setUint32(18, data.length, true); h.setUint32(22, data.length, true); h.setUint16(26, name.length, true);
-    parts.push(h, name, data);
-    const c = new DataView(new ArrayBuffer(46));
-    c.setUint32(0, 0x02014b50, true); c.setUint16(4, 20, true); c.setUint16(6, 20, true); c.setUint16(8, 0x0800, true);
-    c.setUint32(16, crc, true); c.setUint32(20, data.length, true); c.setUint32(24, data.length, true); c.setUint16(28, name.length, true); c.setUint32(42, off, true);
-    central.push(c, name); off += 30 + name.length + data.length;
-  }
-  const csize = central.reduce((a, p) => a + p.byteLength, 0);
-  const e = new DataView(new ArrayBuffer(22));
-  e.setUint32(0, 0x06054b50, true); e.setUint16(8, files.length, true); e.setUint16(10, files.length, true); e.setUint32(12, csize, true); e.setUint32(16, off, true);
-  return new Blob([...parts, ...central, e], { type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' });
-}
-const xesc = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-// плашки — цвета как в исходном документе сценария
-const PLATE = {
-  speech: { fill: 'F5EFFB', border: '7A3FA8', name: '5A1E78', text: '1E1E1E', i: true },
-  dm:     { fill: 'E9F4EC', border: '2E8B57', text: '0E633B', i: true },
-  check:  { fill: 'FDECEC', border: 'C62828', text: 'B41E1E', b: true },
-  note:   { fill: 'F1F1F1', border: '8C8C8C', text: '505050', i: true },
-  vn:     { fill: '1E1B2E', border: '9B6BCC', text: 'A9A3B8', name: 'C9A6FF', speech: 'F2EEF8', i: true },
-  mech:   { fill: 'EDF1F8', border: '1F3864', text: '1E1E1E' },
-  todo:   { fill: 'FFF4DE', border: 'C58A1C', text: '85510B', i: true },
-  sticky: { fill: 'FFF7D1', border: 'D9B02F', text: '1E1E1E' },
-  read:   { fill: 'EAF1FD', border: '3D6FD1', text: '1E1E1E', i: true },
-  warn:   { fill: 'FDECEC', border: 'C62828', text: 'B41E1E' },
-};
-function run(text, o = {}) {
-  const pr = (o.b ? '<w:b/>' : '') + (o.i ? '<w:i/>' : '') + (o.u ? '<w:u w:val="single"/>' : '') + (o.color ? `<w:color w:val="${o.color}"/>` : '') + `<w:sz w:val="${o.sz || 21}"/>`;
-  return String(text).split('\n').map((ln, k) => (k ? `<w:r><w:rPr>${pr}</w:rPr><w:br/></w:r>` : '') + `<w:r><w:rPr>${pr}</w:rPr><w:t xml:space="preserve">${xesc(ln)}</w:t></w:r>`).join('');
-}
-function para(runs, o = {}) {
-  let pr = '';
-  if (o.style) pr += `<w:pStyle w:val="${o.style}"/>`;
-  if (o.keep) pr += '<w:keepNext/>';
-  if (o.plate) { const p = PLATE[o.plate]; pr += `<w:pBdr><w:left w:val="single" w:sz="24" w:space="10" w:color="${p.border}"/></w:pBdr><w:shd w:val="clear" w:color="auto" w:fill="${p.fill}"/><w:spacing w:before="100" w:after="100" w:line="276" w:lineRule="auto"/><w:ind w:left="240" w:right="240"/>`; }
-  else if (!o.style) pr += '<w:spacing w:before="0" w:after="160" w:line="300" w:lineRule="auto"/>';
-  if (o.align) pr += `<w:jc w:val="${o.align}"/>`;
-  return `<w:p><w:pPr>${pr}</w:pPr>${runs}</w:p>`;
-}
-// Абзац карточки → плашка по метке, которую ставит импорт (🗣, ▸ ДМ:, 🎲, ◆ …)
-function blockXml(t) {
-  t = t.trim(); if (!t) return '';
-  let m;
-  if ((m = t.match(/^🗣\s*([^:]{1,40}):\s*([\s\S]*)$/))) { const P = PLATE.speech; return para(run(m[1] + ': ', { b: true, color: P.name }) + run(m[2].replace(/^«|»$/g, ''), { i: true, color: P.text }), { plate: 'speech' }); }
-  if ((m = t.match(/^(?:▸\s*)?ДМ:\s*([\s\S]*)$/)) || (m = t.match(/^▸\s*([\s\S]*)$/))) return para(run('▸  ' + m[1], { i: true, color: PLATE.dm.text }), { plate: 'dm' });
-  if ((m = t.match(/^Проверка:\s*([\s\S]*)$/))) t = '🎲 ' + m[1];
-  if ((m = t.match(/^Механика:\s*([\s\S]*)$/))) t = '◆ ' + m[1];
-  if ((m = t.match(/^(?:⚠\s*)?Важно:\s*([\s\S]*)$/))) return para(run('Важно: ', { b: true, color: PLATE.warn.text }) + run(m[1], { color: PLATE.warn.text }), { plate: 'warn' });
-  if (/^(🎲|⚡)/.test(t)) return para(run(t, { b: true, color: PLATE.check.text }), { plate: 'check' });
-  if (/^◆/.test(t)) return para(run(t, { color: PLATE.mech.text }), { plate: 'mech' });
-  if (/^\/\//.test(t)) return para(run(t, { i: true, color: PLATE.note.text }), { plate: 'note' });
-  if (/^📝/.test(t)) return para(run(t.replace(/^📝\s*/, ''), { i: true, color: PLATE.todo.text }), { plate: 'todo' });
-  if (/^\([\s\S]*\)$/.test(t)) return para(run(t.slice(1, -1), { i: true, color: PLATE.vn.text }), { plate: 'vn' });
-  if ((m = t.match(/^([А-ЯЁA-Z][а-яёa-z]{1,20}):\s+([\s\S]{1,300})$/)) && !t.includes('\n')) { const P = PLATE.vn; return para(run(m[1].toUpperCase() + '  ', { b: true, color: P.name }) + run(m[2], { color: P.speech }), { plate: 'vn' }); }
-  return para(run(t, { color: '1E1E1E' }));
-}
-const textXml = s => String(s || '').split(/\n{2,}/).map(blockXml).join('');
-
-function boardToDocx() {
-  const all = [...items.values()];
-  const cards = all.filter(i => i.type === 'card');
-  const zones = all.filter(i => i.type === 'zone');
-  const others = all.filter(i => i.type !== 'card' && i.type !== 'zone');
-  const area = z => z.w * z.h;
-  const zoneOf = c => { const cx = c.x + c.w / 2, cy = c.y + Math.min(c.h, 60) / 2; return zones.filter(z => cx >= z.x && cx <= z.x + z.w && cy >= z.y && cy <= z.y + z.h).sort((a, b) => area(a) - area(b))[0] || null; };
-  // заголовок — самый крупный свободный текст
-  const texts = others.filter(o => o.type === 'text').sort((a, b) => (b.size || 0) - (a.size || 0));
-  const titleIt = texts.length && (texts[0].size || 0) >= 24 ? texts[0] : null;
-  const b = ws.boards.find(x => x.id === boardId);
-  const title = titleIt ? titleIt.text : (b ? b.name : 'Доска');
-  // порядок: ранги по стрелкам, затем сверху вниз, слева направо
-  const out = new Map(cards.map(c => [c.id, []])), indeg = new Map(cards.map(c => [c.id, 0]));
-  for (const e of edges.values()) if (out.has(e.from) && out.has(e.to)) out.get(e.from).push(e.to);
-  const state = new Map(), keep = new Map(cards.map(c => [c.id, []]));
-  const dfs = u => { state.set(u, 1); for (const v of out.get(u)) { if (state.get(v) === 1) continue; keep.get(u).push(v); if (!state.get(v)) dfs(v); } state.set(u, 2); };
-  for (const c of [...cards].sort((p, q) => p.y - q.y || p.x - q.x)) if (!state.get(c.id)) dfs(c.id);
-  for (const vs of keep.values()) for (const v of vs) indeg.set(v, indeg.get(v) + 1);
-  const rank = new Map(cards.map(c => [c.id, 0])), q = cards.filter(c => !indeg.get(c.id)).map(c => c.id);
-  while (q.length) { const u = q.shift(); for (const v of keep.get(u)) { rank.set(v, Math.max(rank.get(v), rank.get(u) + 1)); indeg.set(v, indeg.get(v) - 1); if (!indeg.get(v)) q.push(v); } }
-  const byOrder = (p, r) => rank.get(p.id) - rank.get(r.id) || p.y - r.y || p.x - r.x;
-  // внутри руты — ветка целиком, потом следующая (а не вперемешку по уровням)
-  const branchOrder = cs => {
-    const ids = new Set(cs.map(c => c.id)), pend = new Map(cs.map(c => [c.id, 0]));
-    for (const c of cs) for (const v of keep.get(c.id)) if (ids.has(v)) pend.set(v, pend.get(v) + 1);
-    const res = [], stack = cs.filter(c => !pend.get(c.id)).sort(byOrder).reverse();
-    while (stack.length) {
-      const c = stack.pop(); res.push(c);
-      const kids = keep.get(c.id).filter(v => ids.has(v)).map(v => items.get(v)).sort((p, r) => p.x - r.x || p.y - r.y);
-      for (const k of kids.reverse()) { pend.set(k.id, pend.get(k.id) - 1); if (!pend.get(k.id)) stack.push(k); }
-    }
-    for (const c of cs.sort(byOrder)) if (!res.includes(c)) res.push(c);
-    return res;
-  };
-  const groups = new Map([[null, []]]); for (const z of [...zones].sort((p, r) => p.x - r.x || p.y - r.y)) groups.set(z, []);
-  for (const c of cards) groups.get(zoneOf(c)).push(c);
-  // ремарки, заметки, картинки — к ближайшей сцене
-  const dist = (a, c) => Math.hypot(Math.max(0, c.x - (a.x + a.w), a.x - (c.x + c.w)), Math.max(0, c.y - (a.y + a.h), a.y - (c.y + c.h)));
-  const satOf = new Map(), loose = [];
-  const pinOf = new Map([...edges.values()].filter(e => e.kind === 'pin').map(e => [e.from, e]));
-  for (const o of others) {
-    if (o === titleIt || (o.type === 'text' && !String(o.text || '').trim())) continue;
-    // проверка на полях, текст которой уже есть в сцене, — в документе не дублируем
-    if (o.type === 'callout' && pinOf.has(o.id)) {
-      const c = items.get(pinOf.get(o.id).to), core = String(o.text || '').replace(/^\s*(🎲|⚡)\s*/, '').trim().slice(0, 30);
-      if (c && core && String(c.text || '').includes(core)) continue;
-      if (c) { if (!satOf.has(c.id)) satOf.set(c.id, []); satOf.get(c.id).push(o); continue; }
-    }
-    let best = null, bd = Infinity; for (const c of cards) { const d = dist(o, c); if (d < bd) { bd = d; best = c; } }
-    if (best && bd < 420) { if (!satOf.has(best.id)) satOf.set(best.id, []); satOf.get(best.id).push(o); } else loose.push(o);
-  }
-  const cardTitle = c => (c.title || '').trim() || 'Без названия';
-  const where = new Map(); for (const [z, cs] of groups) for (const c of cs) where.set(c.id, z);
-  let body = '';
-  body += para(run(title, { b: true, sz: 48, color: '1F3864' }), { style: 'Title' });
-  body += para(run('Экспорт из «Развилки» · ' + new Date().toLocaleDateString('ru'), { i: true, sz: 18, color: '8C8C8C' }));
-  body += para(run('Плашки: ', { b: true, sz: 18, color: '505050' }) + run('реплика персонажа · заметка ДМ · проверка · механика боя · формат новеллы · служебная пометка · TODO · заметка с холста', { sz: 18, color: '505050' }));
-  const satXml = o => (o.spoiler ? para(run('🔒 Спойлер — не показывать игрокам', { sz: 17, b: true, color: '8C8C8C' }), { keep: true }) : '') + satXml0(o);
-  const satXml0 = o => {
-    if (o.type === 'image') return para(run('🖼 Картинка: ', { b: true, color: '505050' }) + run(o.src || '', { color: '3D6FD1', u: true }), { plate: 'note' });
-    if (o.type === 'callout') { const v = o.variant === 'read' ? 'read' : o.variant === 'warn' ? 'warn' : o.variant === 'check' ? 'check' : 'dm'; const head = (CALLOUTS[o.variant] || CALLOUTS.remark).name;
-      const parts = String(o.text || '').split(/\n{2,}/);
-      return para(run(head.toUpperCase(), { b: true, sz: 17, color: PLATE[v].border }), { plate: v, keep: true }) + parts.map(p => /^(🗣|▸|🎲|◆|\/\/|📝)/.test(p.trim()) ? blockXml(p) : para(run(p, { i: PLATE[v].i, color: PLATE[v].text }), { plate: v })).join(''); }
-    if (o.type === 'note') return String(o.text || '').split(/\n{2,}/).map((p, k) => para(run(p, { b: k === 0 && p.length < 80 && p === p.toUpperCase(), color: PLATE.sticky.text }), { plate: 'sticky' })).join('');
-    return textXml(o.text);
-  };
-  const emitCard = c => {
-    const k = KIND[c.kind] || KINDS[0];
-    let x = para(run(cardTitle(c), { color: '1F3864' }) + run('   ' + k.name.toUpperCase(), { sz: 16, color: k.color.slice(1).toUpperCase(), b: true }) + (c.spoiler ? run('   🔒 СПОЙЛЕР', { sz: 16, color: '8C8C8C', b: true }) : ''), { style: 'Heading3', keep: true });
-    x += textXml(c.text);
-    for (const s of satOf.get(c.id) || []) x += satXml(s);
-    const outs = [...edges.values()].filter(e => e.from === c.id).map(e => ({ e, t: items.get(e.to) })).filter(o => o.t);
-    if (outs.length > 1 || outs.some(o => o.e.label || where.get(o.t.id) !== where.get(c.id))) {
-      x += para(run('Переходы:', { b: true, sz: 19, color: '505050' }), { keep: true });
-      for (const { e, t } of outs) {
-        const z = where.get(t.id), zn = z && z !== where.get(c.id) ? ` (${z.label || 'зона'})` : '';
-        x += para(run('→ ', { b: true, color: '1F3864' }) + (e.label ? run(e.label + ': ', { i: true, color: '505050' }) : '') + run(cardTitle(t) + zn, { b: true, color: '1F3864' }));
-      }
-    }
-    return x;
-  };
-  for (const [z, cs] of groups) {
-    if (!cs.length) continue;
-    if (z) body += para(run(z.label || 'Зона', { color: '1F3864' }), { style: 'Heading2', keep: true });
-    else if (groups.size > 1) body += para(run('Общая линия', { color: '1F3864' }), { style: 'Heading2', keep: true });
-    for (const c of branchOrder(cs)) body += emitCard(c);
-  }
-  if (loose.length) { body += para(run('Прочее', { color: '1F3864' }), { style: 'Heading2', keep: true }); for (const o of loose) body += satXml(o); }
-  const doc = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>${body}<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1134" w:right="1134" w:bottom="1134" w:left="1134" w:header="709" w:footer="709" w:gutter="0"/></w:sectPr></w:body></w:document>`;
-  const hs = (id, name, sz, before, color = '1F3864', lvl) => `<w:style w:type="paragraph" w:styleId="${id}"><w:name w:val="${name}"/><w:basedOn w:val="Normal"/><w:next w:val="Normal"/><w:qFormat/><w:pPr><w:keepNext/><w:spacing w:before="${before}" w:after="100"/>${lvl !== undefined ? `<w:outlineLvl w:val="${lvl}"/>` : ''}</w:pPr><w:rPr><w:b/><w:color w:val="${color}"/><w:sz w:val="${sz}"/></w:rPr></w:style>`;
-  const styles = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Segoe UI" w:hAnsi="Segoe UI" w:cs="Segoe UI" w:eastAsia="Segoe UI"/><w:sz w:val="21"/><w:lang w:val="ru-RU"/></w:rPr></w:rPrDefault><w:pPrDefault><w:pPr><w:spacing w:after="120" w:line="276" w:lineRule="auto"/></w:pPr></w:pPrDefault></w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:qFormat/></w:style>${hs('Title', 'Title', 48, 0)}${hs('Heading1', 'heading 1', 36, 360, '1F3864', 0)}${hs('Heading2', 'heading 2', 36, 520, '1F3864', 1)}${hs('Heading3', 'heading 3', 26, 300, '1F3864', 2)}</w:styles>`;
-  const files = [
-    { name: '[Content_Types].xml', text: '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>' },
-    { name: '_rels/.rels', text: '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>' },
-    { name: 'word/_rels/document.xml.rels', text: '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>' },
-    { name: 'word/document.xml', text: doc },
-    { name: 'word/styles.xml', text: styles },
-  ];
-  return { blob: zipStore(files), name: (b ? b.name : title) };
-}
-async function exportDocx() {
-  stopEdit();
-  if (!items.size) { toast('Доска пустая — экспортировать нечего'); return; }
-  const { blob, name } = boardToDocx();
-  if (await saveBlob(name, blob, 'docx', 'Документ Word') && !DESKTOP) toast('Документ Word сохранён в загрузки');
+  for (const t of texts.reverse()) { t.w = t.w || 900; top -= estH(t) + 10; t.x = 0; t.y = top; }
 }
 
 // ================= Отдельное окно =================
@@ -1888,20 +1336,20 @@ async function exportDocx() {
 // размер и место окна браузер запоминает сам. Если установка недоступна — всплывающее окно того же размера.
 let installEvt = null;
 const STANDALONE = matchMedia('(display-mode: standalone)').matches || matchMedia('(display-mode: window-controls-overlay)').matches || navigator.standalone === true;
-window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); installEvt = e; $('#installBtn')?.classList.remove('hidden'); });
+window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); installEvt = e; });
 window.addEventListener('appinstalled', () => { installEvt = null; toast('Установлено. Запускайте «Развилку» из меню Пуск или с рабочего стола.', 5000); });
-if (STANDALONE || MOBILE || DESKTOP || new URLSearchParams(location.search).has('popup')) $('#winBtn').remove();
+if (STANDALONE || MOBILE || new URLSearchParams(location.search).has('popup')) $('#winBtn').remove();
 async function openWindow() {
+  if (installEvt) {
+    installEvt.prompt();
+    const { outcome } = await installEvt.userChoice; installEvt = null;
+    if (outcome === 'accepted') return;
+  }
   await saveNow();
   const w = window.open(location.pathname + '?popup', 'razvilka-' + TAB,
-    `popup=yes,width=${Math.max(360, Math.round(outerWidth * 0.5))},height=${Math.max(480, outerHeight)},left=${screenX + Math.round(outerWidth * 0.5)},top=${screenY}`);
+    `popup=yes,width=${Math.max(360, outerWidth)},height=${Math.max(480, outerHeight)},left=${screenX},top=${screenY}`);
   if (!w) { toast('Браузер заблокировал окно — разрешите всплывающие окна для этого сайта.', 5000); return; }
-  toast('Окно открыто. Эта вкладка остаётся — правки из окна появятся здесь сами.', 4500);
-}
-async function installApp() {
-  if (!installEvt) { toast('Установка недоступна: откройте сайт в Chrome, Edge или Яндекс.Браузере, либо приложение уже установлено.', 5000); return; }
-  installEvt.prompt();
-  await installEvt.userChoice; installEvt = null; $('#installBtn')?.classList.add('hidden');
+  pause();
 }
 
 // ================= Подсказка «где сохранено» =================
@@ -1912,15 +1360,7 @@ async function showSaveTip() {
   try { const est = await navigator.storage.estimate(); usage = fmtBytes(est.usage || 0); } catch {}
   try { persisted = await navigator.storage.persisted(); } catch {}
   const t = lastSavedAt ? lastSavedAt.toLocaleTimeString('ru', { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : null;
-  tip.innerHTML = DESKTOP && DB.db ? `
-    <b>Где хранятся данные</b>
-    <p class="ok">Сохранено <b>в приложении на этом компьютере</b>${t ? ', последний раз в ' + t : ''}. Каждое изменение записывается сразу.</p>
-    <p class="no">В интернет ничего не отправляется.</p>
-    ${backupDir ? `<p class="ok">Резервные копии всей кампании: <b>${xesc(backupDir)}</b>${lastBackupAt ? ', последняя в ' + lastBackupAt.toLocaleTimeString('ru', { hour: '2-digit', minute: '2-digit' }) : ''}. Хранятся копии за 14 последних дней.</p>`
-      : `<p class="warn">Резервные копии выключены. Включите их внизу боковой панели — тогда кампания будет ещё и лежать файлом в выбранной папке.</p>`}
-    <p>Доски приложения и сайта в браузере — отдельные. Перенос — «Экспорт всего» → «Импорт из файла».</p>
-    <small>${usage ? 'Занято: ' + usage : ''}</small>`
-    : DB.db ? `
+  tip.innerHTML = DB.db ? `
     <b>Где хранятся данные</b>
     <p class="ok">Сохранено <b>в этом браузере на этом устройстве</b>${t ? ', последний раз в ' + t : ''}. Каждое изменение записывается сразу.</p>
     <p class="no">На сервер и в интернет ничего не отправляется. GitHub хранит только саму программу, не ваши доски.</p>
@@ -1936,92 +1376,6 @@ saveState.addEventListener('mouseenter', showSaveTip);
 saveState.addEventListener('mouseleave', () => $('#saveTip').classList.add('hidden'));
 saveState.addEventListener('click', () => $('#saveTip').classList.contains('hidden') ? showSaveTip() : $('#saveTip').classList.add('hidden'));
 
-// ================= Приложение для ПК (Tauri) =================
-// В приложении: «Сохранить как…» вместо загрузок, внешние ссылки — в браузере, автокопии в выбранную папку.
-async function saveBlob(name, blob, ext, label) {
-  name = String(name).replace(/[\\/:*?"<>|]+/g, '_');
-  if (!DESKTOP) {
-    const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name + '.' + ext;
-    document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 3000);
-    return true;
-  }
-  try {
-    const path = await tauriInvoke('plugin:dialog|save', { options: { defaultPath: name + '.' + ext, filters: [{ name: label || ext, extensions: [ext] }] } });
-    if (!path) return false;
-    await tauriInvoke('write_file', { path, data: Array.from(new Uint8Array(await blob.arrayBuffer())) });
-    toast('Сохранено: ' + path, 4500); return true;
-  } catch (err) { toast('Не удалось сохранить файл: ' + err, 6000); return false; }
-}
-function openExternal(url) {
-  if (DESKTOP) tauriInvoke('plugin:opener|open_url', { url }).catch(() => toast('Не удалось открыть ссылку'));
-  else window.open(url, '_blank', 'noopener');
-}
-// ---- резервные копии в папку (например, в Яндекс.Диск / OneDrive — тогда они ещё и синхронизируются)
-function scheduleBackup() { if (!DESKTOP || !backupDir) return; clearTimeout(backupTimer); backupTimer = setTimeout(doBackup, 5000); }
-async function doBackup(manual) {
-  clearTimeout(backupTimer); backupTimer = null;
-  if (!DESKTOP || !backupDir) return;
-  try {
-    const boards = await DB.all('boards');
-    const now = new Date(), day = now.toISOString().slice(0, 10);
-    await tauriInvoke('write_backup', { dir: backupDir, latestName: 'Развилка — кампания.json', dailyName: `Развилка — бэкап ${day}.json`,
-      contents: JSON.stringify({ app: 'razvilka', kind: 'workspace', version: 1, ws, boards }), keep: 14 });
-    lastBackupAt = now; renderBackupBtn();
-    if (manual) toast('Копия сохранена в «' + backupDir + '»', 4000);
-  } catch (err) { toast('Резервная копия не записалась: ' + err, 6000); }
-}
-function renderBackupBtn() {
-  const b = $('#backupBtn'); if (!b) return;
-  const folder = backupDir ? backupDir.split(/[\\/]/).filter(Boolean).pop() : '';
-  b.textContent = backupDir ? `Резервные копии: ${folder}` + (lastBackupAt ? ` · ${lastBackupAt.toLocaleTimeString('ru', { hour: '2-digit', minute: '2-digit' })}` : '') : 'Резервные копии: выключены';
-  b.title = backupDir || 'Выберите папку — приложение будет само сохранять туда копию всей кампании';
-}
-async function chooseBackupDir() {
-  try {
-    const dir = await tauriInvoke('plugin:dialog|open', { options: { directory: true, multiple: false, title: 'Папка для резервных копий Развилки' } });
-    if (!dir) return;
-    backupDir = Array.isArray(dir) ? dir[0] : dir;
-    try { localStorage.setItem(BK_KEY, backupDir); } catch {}
-    renderBackupBtn(); await doBackup(true);
-  } catch (err) { toast('Не удалось выбрать папку: ' + err, 5000); }
-}
-let importMode = 'add';
-function backupMenu(btnEl) {
-  const r = btnEl.getBoundingClientRect();
-  const opts = [{ label: backupDir ? 'Сменить папку…' : 'Выбрать папку…', fn: chooseBackupDir }];
-  if (backupDir) opts.push({ label: 'Сохранить копию сейчас', fn: () => doBackup(true) },
-    { label: 'Выключить копии', fn: () => { backupDir = ''; try { localStorage.removeItem(BK_KEY); } catch {} renderBackupBtn(); } });
-  opts.push({ label: 'Восстановить из копии (заменить всё)…', danger: true, fn: () => { importMode = 'restore'; $('#importFile').click(); } });
-  showMenu(r.right + 8, r.top - 60, opts, 'Резервные копии');
-}
-async function restoreWorkspace(d) {
-  if (!await popAsk({ anchor: $('#backupBtn'), title: 'Заменить всё содержимое?', input: false, danger: true, ok: 'Заменить',
-    message: `Все текущие папки и доски заменятся содержимым копии (${(d.boards || []).length} досок). Отменить это будет нельзя.` })) return;
-  stopEdit(); clearTimeout(saveTimer);
-  for (const b of await DB.all('boards')) await DB.del('boards', b.id);
-  for (const b of d.boards) await DB.put('boards', b);
-  ws = { ...d.ws, id: 'ws' }; await DB.put('meta', ws);
-  boardId = null; contentChanged = false;
-  const start = ws.boards.find(b => b.id === ws.current) ? ws.current : ws.boards[0]?.id;
-  if (start) await openBoard(start);
-  renderTree(); toast('Кампания восстановлена из копии', 3000);
-}
-if (DESKTOP) {
-  const foot = $('.sbfoot');
-  const b = document.createElement('button'); b.id = 'backupBtn'; b.className = 'btn ghost';
-  b.addEventListener('click', () => backupMenu(b));
-  foot.insertBefore(b, foot.firstChild); renderBackupBtn();
-}
-
-// ================= Версия =================
-async function showVersion() {
-  let v = APP_VERSION, where = 'веб-версия';
-  if (DESKTOP) { where = 'приложение для ПК'; try { v = await tauriInvoke('plugin:app|version'); } catch {} }
-  const text = `Развилка ${v} · ${where}`;
-  for (const el of document.querySelectorAll('.app-version')) el.textContent = text;
-}
-showVersion();
-
 // ================= Кнопки =================
 const actions = {
   sidebar: () => toggleSidebar(),
@@ -2029,15 +1383,17 @@ const actions = {
   undo, redo, fit,
   boxmode: () => { boxMode = !boxMode; updateUI(); toast(boxMode ? 'Режим рамки: тяните по пустому месту, чтобы выделить' : 'Режим рамки выключен', 1800); },
   search: () => $('#searchBox').classList.contains('hidden') ? openSearch() : closeSearch(),
-  newFolder: b => newFolder(null, sideAnchor(b)),
-  newBoard: b => newBoard(undefined, undefined, sideAnchor(b)),
-  exportAll, importAll: () => $('#importFile').click(), exportDocx,
+  newFolder: () => newFolder(null),
+  newBoard: () => newBoard(),
+  exportAll, importAll: () => $('#importFile').click(),
   aiGuide: () => {
-    saveBlob('Развилка — инструкция для нейросети', new Blob([window.RAZVILKA_AI_GUIDE || ''], { type: 'text/markdown' }), 'md', 'Markdown');
-    if (!DESKTOP) toast('Отдайте нейросети этот файл и документ сценария. Её ответ сохраните как .json и загрузите через «Импорт из файла».', 7000);
+    const blob = new Blob([window.RAZVILKA_AI_GUIDE || ''], { type: 'text/markdown' });
+    const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'Развилка — инструкция для нейросети.md';
+    document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 3000);
+    toast('Отдайте нейросети этот файл и документ сценария. Её ответ сохраните как .json и загрузите через «Импорт из файла».', 7000);
   },
-  theme: toggleTheme, help: () => toggleHelp(), accent: b => accentMenu(b),
-  window: openWindow, install: installApp, reattach: () => location.reload(),
+  theme: toggleTheme, help: () => toggleHelp(),
+  window: openWindow, reattach: () => location.reload(),
 };
 document.addEventListener('click', e => {
   const b = e.target.closest('[data-act]'); if (!b || b.disabled) return;
@@ -2109,10 +1465,8 @@ function sampleBoard() {
   const start = ws.boards.find(b => b.id === ws.current) ? ws.current : ws.boards[0]?.id;
   if (start) await openBoard(start); else await newBoard(null, 'Новая доска');
   if (!MOBILE && innerWidth > 1200) toggleSidebar(true);
-  // Кэш приложения не используется: снимаем старый service worker и его кэш, если остались от прошлых версий.
-  try { navigator.serviceWorker?.getRegistrations().then(rs => rs.forEach(r => r.unregister())).catch(() => {}); } catch {}
-  try { window.caches?.keys().then(ks => ks.forEach(k => caches.delete(k))).catch(() => {}); } catch {}
+  if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
 })();
 
-window.__razvilka = { items, edges, view, selected, fit, estH }; // для отладки
+window.__razvilka = { items, edges, view, selected, fit }; // для отладки
 })();
